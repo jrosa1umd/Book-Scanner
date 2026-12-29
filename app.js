@@ -1,4 +1,4 @@
-import { DEFAULTS, OPTIONS, money, span, readIsbn, shortTitle, matchLibby, audibleDeal, recommend } from './logic.js';
+import { DEFAULTS, OPTIONS, money, span, readIsbn, shortTitle, matchLibby, authorFrom, sameTitle, audibleDeal, recommend } from './logic.js';
 
 const LIBRARY = 'maryland'; // Maryland's Digital Library, which Anne Arundel County Public Library belongs to
 const ZXING = 'https://cdn.jsdelivr.net/npm/zxing-wasm@3.1.9/dist/';
@@ -26,11 +26,13 @@ let book = null, live = {}, entries = {}, speed = 'norush', editing = null, draf
 
 // ---------- Network ----------
 // The free book catalog sometimes stalls or drops a request, so ask again after a pause and take the first good answer.
+// Gives null when the source answers but has nothing for us.
 async function getJson(url) {
   const stop = new AbortController();
   const ask = async pause => {
     await new Promise(r => setTimeout(r, pause));
     const r = await fetch(url, { signal: stop.signal });
+    if (r.status >= 400 && r.status < 500) return null;
     if (!r.ok) throw new Error('HTTP ' + r.status);
     return r.json();
   };
@@ -43,34 +45,63 @@ const fromOL = (d, isbn) => {
   const e = isbn && d.editions?.docs?.[0];
   return { key: d.key, title: shortTitle(e?.title || d.title), workTitle: d.title, authors: d.author_name || [], cover: e?.cover_i || d.cover_i, year: d.first_publish_year, isbn };
 };
+// Barnes & Noble's public listing for one ISBN: title, cover, blurb and online price.
+const listings = {};
+const listing = isbn => listings[isbn] ||= getJson(`https://shop.barnesandnoble.com/products/${isbn}.oembed`).catch(e => { delete listings[isbn]; throw e; });
+async function findAuthor(title, blurb) {
+  const q = encodeURIComponent(title);
+  const [a, b] = await Promise.allSettled([getJson(`${OL}title=${q}&fields=title,author_name&limit=20`), libbySearch(title)]);
+  const names = [...(a.value?.docs || []).filter(d => sameTitle(d.title, title)).flatMap(d => d.author_name || []),
+    ...(b.value || []).filter(i => sameTitle(i.title, title)).map(i => i.firstCreatorName)].filter(Boolean);
+  return authorFrom(blurb, names);
+}
 async function byIsbn(isbn) {
+  const known = store.get('isbns', {})[isbn];
+  const shop = listing(isbn).then(v => ({ v }), e => ({ e }));
+  if (known) return known;
   let failed = null;
   try {
-    const d = (await getJson(`${OL}q=isbn:${isbn}&fields=${FIELDS}&limit=1`)).docs[0];
+    const d = (await getJson(`${OL}q=isbn:${isbn}&fields=${FIELDS}&limit=1`))?.docs[0];
     if (d) return fromOL(d, isbn);
   } catch (e) { failed = e; }
+  const { v, e } = await shop;
+  if (v?.title) {
+    const title = shortTitle(v.title), author = await findAuthor(title, v.description);
+    return { key: 'isbn:' + isbn, title, authors: author ? [author] : [], isbn, coverUrl: v.thumbnail_url?.replace(/^\/\//, 'https://') };
+  }
   try {
-    const v = (await getJson(`https://www.googleapis.com/books/v1/volumes?q=isbn:${isbn}&country=US`)).items?.[0]?.volumeInfo;
-    if (v?.title) return { key: 'isbn:' + isbn, title: shortTitle(v.title), authors: v.authors || [], isbn, coverUrl: v.imageLinks?.thumbnail?.replace('http:', 'https:') };
+    const g = (await getJson(`https://www.googleapis.com/books/v1/volumes?q=isbn:${isbn}&country=US`))?.items?.[0]?.volumeInfo;
+    if (g?.title) return { key: 'isbn:' + isbn, title: shortTitle(g.title), authors: g.authors || [], isbn, coverUrl: g.imageLinks?.thumbnail?.replace('http:', 'https:') };
   } catch { /* a backup source that is often over its free limit */ }
-  if (failed) throw failed;
+  if (failed || e) throw failed || e;
   return null;
 }
+// Remember which book an ISBN belongs to once you've told the app.
+function learn(b) { if (b.isbn) store.set('isbns', { ...store.get('isbns', {}), [b.isbn]: b }); }
 async function byWords(q) {
   const r = await getJson(`${OL}q=${encodeURIComponent(q)}&fields=key,title,author_name,cover_i,first_publish_year&limit=15`);
   const junk = d => /^(summary|study guide|analysis|workbook|sparknotes)\b/i.test(d.title) || !d.author_name;
-  return r.docs.sort((a, b) => junk(a) - junk(b)).slice(0, 8).map(d => fromOL(d));
+  return (r?.docs || []).sort((a, b) => junk(a) - junk(b)).slice(0, 8).map(d => fromOL(d));
 }
-async function checkLibby() {
-  const id = ++run, b = book;
-  live = { 'libby-ebook': { state: 'loading' }, 'libby-audio': { state: 'loading' } };
-  const ask = q => getJson(`https://thunder.api.overdrive.com/v2/libraries/${LIBRARY}/media?query=${encodeURIComponent(q)}&mediaTypes=ebook,audiobook&perPage=50`);
+const libbySearch = async q => (await getJson(`https://thunder.api.overdrive.com/v2/libraries/${LIBRARY}/media?query=${encodeURIComponent(q)}&mediaTypes=ebook,audiobook&perPage=50`))?.items || [];
+async function checkPrint(id) {
+  if (!book.isbn) return;
+  try {
+    const v = await listing(book.isbn), o = v?.offers?.[0];
+    if (id !== run || !(o?.price > 0) || o.currency_code !== 'USD' || !o.in_stock) return;
+    live['bn-print'] = { state: 'ok', cost: o.price, wait: null, src: 'live', at: Date.now(), note: 'Online price for the edition you scanned. A store’s price may differ' };
+    if (view === 'book') renderBook();
+  } catch { /* the row still offers a link and a place to enter the price */ }
+}
+async function checkLibby(id) {
+  const b = book;
+  Object.assign(live, { 'libby-ebook': { state: 'loading' }, 'libby-audio': { state: 'loading' } });
   let next;
   try {
     const title = shortTitle(b.title);
-    let items = (await ask(`${title} ${b.authors[0] || ''}`)).items || [];
+    let items = await libbySearch(`${title} ${b.authors[0] || ''}`);
     const find = t => matchLibby(items, b, t);
-    if (!find('ebook') && !find('audiobook')) items = items.concat((await ask(title)).items || []);
+    if (!find('ebook') && !find('audiobook')) items = items.concat(await libbySearch(title));
     const at = Date.now();
     next = Object.fromEntries(OPTIONS.filter(o => o.libby).map(o =>
       [o.id, { ...(find(o.libby) || { state: 'none', why: 'Not found in your library’s collection' }), src: 'live', at }]));
@@ -79,7 +110,7 @@ async function checkLibby() {
     next = { 'libby-ebook': e, 'libby-audio': e };
   }
   if (id !== run) return;
-  live = next;
+  Object.assign(live, next);
   if (view === 'book') renderBook();
 }
 
@@ -105,10 +136,10 @@ function openBook(b, v) {
   loadBook(); go(v, view === 'scan');
 }
 function loadBook() {
-  run++; live = {};
+  const id = ++run; live = {};
   entries = book.sample ? {} : store.get('entries', {})[book.key] || {};
   if (book.sample) for (const [k, d] of Object.entries(book.data)) live[k] = { state: 'ok', ...d, src: 'sample' };
-  else checkLibby();
+  else { checkLibby(id); checkPrint(id); }
 }
 
 // ---------- Home ----------
@@ -150,15 +181,17 @@ async function lookup(q) {
   } catch { if (view === from) say('I couldn’t reach the book catalog. Check your signal and try again.'); }
 }
 const NOT_BOOK = 'That barcode isn’t a book’s ISBN. Look for one starting with 978. On small paperbacks it’s often inside the front cover.';
-let finding = false;
+let finding = false, pending = null; // pending: an ISBN no catalog knew, waiting for you to pick its book
 async function findIsbn(isbn) {
   if (finding) return; finding = true; say('Found the barcode. Looking up the book…');
+  pending = null;
   const from = view;
   try {
     const b = await byIsbn(isbn);
     if (view !== from) return;
     if (b) { note = ''; openBook(b, 'confirm'); return; }
-    note = `I read the barcode (${isbn}), but the catalog doesn’t have that edition. Try the title instead.`;
+    pending = isbn;
+    note = `The barcode scanned fine (${isbn}), but none of the catalogs list it yet. Search the title once and I’ll remember it next time.`;
   } catch {
     if (view !== from) return;
     note = 'I read the barcode, but couldn’t reach the book catalog. Check your signal and try again.';
@@ -166,13 +199,22 @@ async function findIsbn(isbn) {
   from === 'scan' ? history.back() : say(note);
 }
 function renderHits() {
-  main.innerHTML = `<h1>Which one is it?</h1><ul class="stack">${hits.map((b, i) => `<li><button class="hit" type="button" data-hit="${i}">${cover(b)}
+  main.innerHTML = `<h1>${pending ? 'Which one did you scan?' : 'Which one is it?'}</h1><ul class="stack">${hits.map((b, i) => `<li><button class="hit" type="button" data-hit="${i}">${cover(b)}
     <span><b>${esc(b.title)}</b><span class="soft">${esc(b.authors.slice(0, 2).join(', ') || 'Author not listed')}${b.year ? ' · ' + b.year : ''}</span></span></button></li>`).join('')}</ul>
     ${message()}${searchBox()}`;
 }
 function renderConfirm() {
-  main.innerHTML = `<div class="confirm">${cover(book)}<h1>${esc(book.title)}</h1><p>by ${esc(book.authors.join(', ') || 'author not listed')}</p></div>
-    <div class="stack"><button class="btn go big" id="yes" type="button">Yes, that’s it</button><button class="btn" id="no" type="button">No, try again</button></div>`;
+  main.innerHTML = `<div class="confirm">${cover(book)}<h1>${esc(book.title)}</h1>${book.authors.length ? `<p>by ${esc(book.authors.join(', '))}</p>` : ''}</div>
+    <form class="stack" id="confirm" novalidate>${book.authors.length ? '' : '<label for="author">Who’s the author? It’s on the cover.<input id="author" autocomplete="off"></label><p class="err" role="alert"></p>'}<button class="btn go big" id="yes">Yes, that’s it</button><button class="btn" id="no" type="button">No, try again</button></form>`;
+}
+
+function confirmBook(f) {
+  const a = f.querySelector('#author');
+  if (a) {
+    if (!a.value.trim()) { f.querySelector('.err').textContent = 'Add the author so I find the right ebook and audiobook.'; return; }
+    book = { ...book, authors: [a.value.trim()] }; learn(book); loadBook();
+  }
+  go('book', true);
 }
 
 // ---------- Scanner ----------
@@ -194,7 +236,7 @@ function stopCamera() { camRun++; stream?.getTracks().forEach(t => t.stop()); st
 function renderScan() {
   note = '';
   main.innerHTML = `<h1>Scan the barcode</h1><div class="cam"><video playsinline muted autoplay aria-label="Camera view"></video></div>
-    <p id="hint">Fit the barcode inside the box. It’s usually on the back cover.</p>${message()}
+    <p id="hint">Point the camera at the back of the book. The barcode can be anywhere in view, so there’s no need to get close.</p>${message()}
     <label class="btn file">Take a photo instead<input id="photo" type="file" accept="image/*" capture="environment"></label>${searchBox()}`;
   startCamera();
 }
@@ -204,7 +246,7 @@ async function startCamera() {
   if (!navigator.mediaDevices?.getUserMedia) return noCam('This browser can’t open the camera here. Take a photo of the barcode, or type the ISBN.');
   const ready = loadScanner(); ready.catch(() => {});
   try {
-    const s = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: 'environment', width: { ideal: 1920 }, height: { ideal: 1080 } } });
+    const s = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: 'environment', width: { ideal: 2560 }, height: { ideal: 1440 } } });
     if (id !== camRun) return s.getTracks().forEach(t => t.stop());
     stream = s; video.srcObject = s; await video.play().catch(() => {});
   } catch (e) {
@@ -213,20 +255,21 @@ async function startCamera() {
   }
   try { await ready; } catch { stopCamera(); camRun = id; return noCam('The scanner didn’t load. Check your signal, or type the ISBN.'); }
   const canvas = document.createElement('canvas'), ctx = canvas.getContext('2d', { willReadFrequently: true }), began = Date.now();
-  let warned = false;
-  while (id === camRun) {
-    if (video.videoWidth && !finding) {
-      // Read the middle of the picture, a little larger than the box on screen.
-      const w = Math.min(video.videoWidth, video.videoHeight * 1.2), h = video.videoHeight * .6, k = Math.min(1, 1280 / w);
+  let warned = false, others = 0;
+  for (let turn = 0; id === camRun; turn++) {
+    const W = video.videoWidth, H = video.videoHeight;
+    if (W && !finding) {
+      // Take turns: the whole view, then the middle in full detail for a small or far-off barcode.
+      const part = turn % 2 ? .6 : 1, w = W * part, h = H * part, k = Math.min(1, 1920 / Math.max(w, h));
       canvas.width = w * k; canvas.height = h * k;
-      ctx.drawImage(video, (video.videoWidth - w) / 2, (video.videoHeight - h) / 2, w, h, 0, 0, canvas.width, canvas.height);
+      ctx.drawImage(video, (W - w) / 2, (H - h) / 2, w, h, 0, 0, canvas.width, canvas.height);
       const r = await read(ctx.getImageData(0, 0, canvas.width, canvas.height)).catch(() => null);
       if (id !== camRun) return;
       if (r?.isbn) { navigator.vibrate?.(60); findIsbn(r.isbn); }
-      else if (r) say(NOT_BOOK);
-      else if (!warned && Date.now() - began > 10000) { warned = true; say('Still looking. Try more light, hold the book flat, and move it a little farther away.'); }
+      else if (r) { if (++others === 4) say(NOT_BOOK); } // the ISBN may be the next thing it sees, so don't complain at once
+      else if (!warned && Date.now() - began > 10000) { warned = true; say('Still looking. Try more light, or tilt the book to lose the glare.'); }
     }
-    await new Promise(r => setTimeout(r, 140));
+    await new Promise(r => setTimeout(r, 80));
   }
 }
 async function readPhoto(file) {
@@ -256,7 +299,8 @@ function link(o, r) {
   if (o.id === 'audible') return 'https://www.audible.com/search?keywords=' + q;
   if (o.id === 'kindle') return `https://www.amazon.com/s?k=${q}&i=digital-text`;
   if (o.store === 'Amazon') return `https://www.amazon.com/s?k=${q}%20${o.format.toLowerCase()}&i=stripbooks`;
-  return 'https://www.barnesandnoble.com/s/' + q;
+  if (o.id === 'bn-print' && live[o.id]) return `https://shop.barnesandnoble.com/products/${book.isbn}`;
+  return 'https://www.barnesandnoble.com/search?q=' + (o.id === 'bn-print' && book.isbn ? book.isbn : q);
 }
 function rows() {
   return OPTIONS.map(o => {
@@ -272,7 +316,7 @@ function tag(r) {
   if (r.src === 'mine') return `<p class="tag"><b>Entered by you</b>, ${day(r.at)}${Date.now() - r.at > 6048e5 ? '. Over a week old, so check it again' : ''}</p>`;
   return '';
 }
-const waitText = r => r.wait ? `${r.libby ? 'wait ' : ''}about ${span(r.wait)}` : r.lucky ? 'ready now (Lucky Day copy)' : r.libby ? 'ready now' : r.digital ? 'instant' : 'today';
+const waitText = r => r.wait == null ? 'arrival time not listed' : r.wait ? `${r.libby ? 'wait ' : ''}about ${span(r.wait)}` : r.lucky ? 'ready now (Lucky Day copy)' : r.libby ? 'ready now' : r.digital ? 'instant' : 'today';
 function costBlock(r) {
   if (r.state === 'ok') return `${r.cost === 0 ? 'Free' : r.how === 'credit' ? '1 credit' : money(r.cost)}<small>${waitText(r)}</small>`;
   return `<small>${r.state === 'loading' ? 'Checking…' : r.state === 'none' ? 'Not available' : r.state === 'todo' ? 'No live price' : 'Wait unknown'}</small>`;
@@ -280,6 +324,7 @@ function costBlock(r) {
 function form(r) {
   const e = entries[r.id] || {};
   const v = x => x == null ? '' : esc(x);
+  if (!entries[r.id] && !r.digital && r.state === 'ok') e.cost = r.cost;
   const f = draft || { price: v(e.price ?? e.cost), regular: v(e.regular), credit: e.credit ?? true, wait: v(e.wait) };
   const num = (id, label, val) => `<label for="${id}">${label}<input id="${id}" name="${id}" inputmode="decimal" autocomplete="off" placeholder="$" value="${esc(val)}"></label>`;
   const waits = r.libby ? [[0, 'Ready now'], [7, '1 week'], [14, '2 weeks'], [28, '4 weeks'], [56, '8 weeks'], [91, '3 months'], [183, '6 months'], [365, 'A year or more']]
@@ -312,7 +357,8 @@ function renderBook() {
     <section class="stack"><h2>All your options</h2>${all.map(r => `<div class="opt" id="opt-${r.id}"><div class="top"><div><h3>${r.format}</h3><p>${r.store}</p></div><p class="cost">${costBlock(r)}</p></div>
       ${r.note && r.state === 'ok' ? `<p>${esc(r.note)}.</p>` : r.why ? `<p>${esc(r.why)}.</p>` : ''}${tag(r)}
       ${editing === r.id ? form(r) : ''}<div class="row"><a class="btn" href="${esc(link(r, r))}" target="_blank" rel="noopener"${r.state === 'todo' ? ` data-check="${r.id}"` : ''}>${store(r)}</a>
-      ${editing === r.id || book.sample ? '' : `<button class="btn" type="button" data-edit="${r.id}">${entries[r.id] ? 'Change' : r.libby ? 'Enter a wait' : 'Enter price'}</button>`}</div></div>`).join('')}
+      ${editing === r.id || book.sample ? '' : `<button class="btn" type="button" data-edit="${r.id}">${entries[r.id] ? 'Change' : r.libby ? 'Enter a wait' : 'Enter price'}</button>`}</div>
+      ${r.state === 'ok' && r.wait == null && editing !== r.id ? `<button class="btn" type="button" data-today="${r.id}">I can get it today</button>` : ''}</div>`).join('')}
     <p class="small soft">Libby waits are for Maryland’s Digital Library, which Anne Arundel shares. If your Libby app shows a different wait, enter that one.</p></section>
     <button class="btn go big" id="scan" type="button">Scan another book</button>`;
   if (focus) document.getElementById(focus)?.focus({ preventScroll: true });
@@ -367,21 +413,21 @@ sf.onsubmit = e => {
 document.getElementById('home').onclick = () => { note = ''; go('home'); };
 main.addEventListener('submit', e => {
   e.preventDefault();
-  if (e.target.id === 'search') { document.activeElement?.blur(); lookup(e.target.querySelector('#q').value); } else if (e.target.dataset.form) submitEntry(e.target);
+  if (e.target.id === 'search') { document.activeElement?.blur(); lookup(e.target.querySelector('#q').value); } else if (e.target.id === 'confirm') confirmBook(e.target); else if (e.target.dataset.form) submitEntry(e.target);
 });
 main.addEventListener('change', e => { if (e.target.id === 'photo') readPhoto(e.target.files[0]); });
 main.addEventListener('click', e => {
   const t = e.target.closest('button,a'); if (!t) return;
   const d = t.dataset;
   if (t.id === 'scan') go('scan');
-  else if (t.id === 'yes') go('book', true);
   else if (t.id === 'no') { note = ''; go('home', true); }
   else if (t.id === 'real') { speed = 'norush'; const s = book; note = ''; go('home', true); lookup(`${s.title} ${s.authors[0]}`); }
   else if (d.sample) openBook(SAMPLES[d.sample], 'book');
-  else if (d.hit) openBook(hits[d.hit], 'book');
+  else if (d.hit) { const b = pending ? { ...hits[d.hit], isbn: pending } : hits[d.hit]; learn(b); pending = null; openBook(b, 'book'); }
   else if (d.speed) { speed = d.speed; renderBook(); saveSpot(); }
   else if (d.edit) edit(d.edit);
   else if (d.jump) edit(d.jump, true);
+  else if (d.today) saveEntry(d.today, { cost: live[d.today].cost, wait: 0 });
   else if (d.none) saveEntry(d.none, { none: true });
   else if (d.clear) saveEntry(d.clear, null);
   else if ('cancel' in d) edit(null);
