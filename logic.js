@@ -7,6 +7,8 @@ export const OPTIONS = [
   { id: 'libby-audio', store: 'Libby', format: 'Audiobook', digital: true, libby: 'audiobook' },
   { id: 'audible', store: 'Audible', format: 'Audiobook', digital: true },
   { id: 'kindle', store: 'Kindle', format: 'Ebook', digital: true },
+  { id: 'apple-ebook', store: 'Apple Books', format: 'Ebook', digital: true, apple: 'ebook' },
+  { id: 'apple-audio', store: 'Apple Books', format: 'Audiobook', digital: true, apple: 'audiobook' },
   { id: 'bn-ebook', store: 'Barnes & Noble', format: 'Ebook', digital: true },
   { id: 'bn-print', store: 'Barnes & Noble', format: 'Print', digital: false },
   { id: 'amazon-paper', store: 'Amazon', format: 'Paperback', digital: false },
@@ -65,6 +67,17 @@ function libbyStatus(i) {
   if (!i.ownedCopies) return { ...base, state: 'none', why: 'The library lists it but has no copies yet' };
   if (i.estimatedWaitDays == null) return { ...base, state: 'unknown', why: 'The library has it but gave no wait time' };
   return { ...base, state: 'ok', cost: 0, wait: i.estimatedWaitDays };
+}
+
+// Apple lists bundles, summaries and look-alikes next to the real book, so the title and author must both match.
+export function matchApple(items, book, today = Date.now()) {
+  const titles = [book.title, book.workTitle].filter(Boolean).map(titleKey), names = (book.authors || []).filter(surname);
+  const hit = items.find(i => {
+    const t = i.trackName || i.collectionName || '', cost = i.price ?? i.collectionPrice;
+    return titles.includes(titleKey(t)) && !/bundle|box(ed)? set|collection|omnibus|\d ?(in|-) ?\d|books \d|summary|study guide|analysis|workbook|sampler|preview|excerpt|\babridged/i.test(t) &&
+      names.some(n => { const w = plain(i.artistName).split(' '); return w.includes(surname(n)) && w.some(x => x[0] === plain(n)[0]); }) && i.currency === 'USD' && cost >= 0 && !(Date.parse(i.releaseDate) > today);
+  });
+  return hit ? { cost: hit.price ?? hit.collectionPrice, url: hit.trackViewUrl || hit.collectionViewUrl } : null;
 }
 
 // A store listing gives a title and blurb but no author. Many books share a title, so only trust a name the blurb backs up.
@@ -161,7 +174,7 @@ export function recommend(rows, speed, s) {
   if (over.length) t.push(`${up(NAME(over[0]))} is over your ${money(s.max)} limit.`);
 
   let gap = '';
-  if (best.cost > 0 && todo.length) gap = `Not checked yet: ${[...new Set(todo.map(r => r.store + ' ' + r.format.toLowerCase()))].join(', ')}. One of these could be cheaper.`;
+  if (best.cost > 0 && todo.length) gap = `No live price from: ${[...new Set(todo.map(r => r.store + ' ' + r.format.toLowerCase()))].join(', ')}. One of these could be cheaper.`;
   else if (best.wait > 0 && !soon && ask.length) gap = 'Want it sooner? Enter an Audible or Kindle price to compare.';
   if (shelfText && best.cost > 0) gap = `${gap} ${shelfText}`.trim();
   if (missed) t.push(missed);

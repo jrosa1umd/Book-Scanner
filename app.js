@@ -1,4 +1,4 @@
-import { DEFAULTS, OPTIONS, money, span, readIsbn, shortTitle, matchLibby, authorFrom, sameTitle, bookKey, audibleDeal, recommend } from './logic.js';
+import { DEFAULTS, OPTIONS, money, span, readIsbn, shortTitle, matchLibby, matchApple, authorFrom, sameTitle, bookKey, audibleDeal, recommend } from './logic.js';
 
 const LIBRARY = 'maryland'; // Maryland's Digital Library, which Anne Arundel County Public Library belongs to
 const ZXING = 'https://cdn.jsdelivr.net/npm/zxing-wasm@3.1.9/dist/';
@@ -93,13 +93,44 @@ async function checkPrint(id) {
     if (view === 'book') renderBook();
   } catch { /* the row still offers a link and a place to enter the price */ }
 }
+// Barnes & Noble's ebook has its own ISBN, which the library's listing for the same ebook gives us.
+async function checkNook(id, item) {
+  const isbn = item?.formats?.flatMap(f => f.identifiers || []).find(x => x.type === 'ISBN')?.value;
+  if (!isbn) return;
+  try {
+    const v = await listing(isbn), o = v?.offers?.[0];
+    if (id !== run || !(o?.price > 0) || o.currency_code !== 'USD' || !o.in_stock || !sameTitle(v.title, book.title)) return;
+    live['bn-ebook'] = { state: 'ok', cost: o.price, wait: 0, src: 'live', at: Date.now(), url: `https://shop.barnesandnoble.com/products/${isbn}` };
+    if (view === 'book') renderBook();
+  } catch { /* the row still offers a link */ }
+}
+async function checkApple(id, o) {
+  const b = book, url = `https://itunes.apple.com/search?country=US&limit=25&media=${o.apple}&term=${encodeURIComponent(`${shortTitle(b.title)} ${b.authors[0] || ''}`.trim())}`;
+  live[o.id] = { state: 'loading' };
+  let next = { state: 'todo', why: 'Apple Books didn’t answer just now' };
+  for (const pause of [0, 1500, 3000]) { // Apple turns away some requests when it's busy
+    await new Promise(r => setTimeout(r, pause));
+    if (id !== run) return;
+    const stop = new AbortController(), timer = setTimeout(() => stop.abort(), 6000);
+    try {
+      const r = await fetch(url, { signal: stop.signal });
+      if (!r.ok) continue;
+      const hit = matchApple((await r.json()).results, b);
+      next = hit ? { state: 'ok', ...hit, wait: 0, src: 'live', at: Date.now() } : { state: 'none', why: 'I didn’t find this book on Apple Books', src: 'live', at: Date.now() };
+      break;
+    } catch { /* try again */ } finally { clearTimeout(timer); }
+  }
+  if (id !== run) return;
+  live[o.id] = next;
+  if (view === 'book') renderBook();
+}
 async function checkLibby(id) {
   const b = book;
   Object.assign(live, { 'libby-ebook': { state: 'loading' }, 'libby-audio': { state: 'loading' } });
-  let next;
+  let next, items = [];
   try {
     const title = shortTitle(b.title);
-    let items = await libbySearch(`${title} ${b.authors[0] || ''}`);
+    items = await libbySearch(`${title} ${b.authors[0] || ''}`);
     const find = t => matchLibby(items, b, t);
     if (!find('ebook') && !find('audiobook')) items = items.concat(await libbySearch(title));
     const at = Date.now();
@@ -111,6 +142,7 @@ async function checkLibby(id) {
   }
   if (id !== run) return;
   Object.assign(live, next);
+  checkNook(id, items.find(i => i.id === next['libby-ebook'].itemId));
   if (view === 'book') renderBook();
 }
 
@@ -139,7 +171,7 @@ function loadBook() {
   const id = ++run; live = {};
   entries = book.sample ? {} : store.get('entries', {})[bookKey(book)] || store.get('entries', {})[book.key] || {};
   if (book.sample) for (const [k, d] of Object.entries(book.data)) live[k] = { state: 'ok', ...d, src: 'sample' };
-  else { checkLibby(id); checkPrint(id); }
+  else { checkLibby(id); checkPrint(id); for (const o of OPTIONS) if (o.apple) checkApple(id, o); }
 }
 
 // ---------- Home ----------
@@ -299,6 +331,8 @@ async function readPhoto(file) {
 function link(o, r) {
   const q = encodeURIComponent(`${shortTitle(book.title)} ${book.authors[0] || ''}`.trim());
   if (o.libby) return r?.itemId ? `https://${LIBRARY}.overdrive.com/media/${r.itemId}` : `https://${LIBRARY}.overdrive.com/search?query=${q}`;
+  if (live[o.id]?.url) return live[o.id].url;
+  if (o.apple) return `https://books.apple.com/us/search?term=${q}`;
   if (o.id === 'audible') return 'https://www.audible.com/search?keywords=' + q;
   if (o.id === 'kindle') return `https://www.amazon.com/s?k=${q}&i=digital-text`;
   if (o.store === 'Amazon') return `https://www.amazon.com/s?k=${q}%20${o.format.toLowerCase()}&i=stripbooks`;
@@ -322,7 +356,7 @@ function tag(r) {
 const waitText = r => r.wait == null ? 'arrival time not listed' : r.wait ? `${r.libby ? 'wait ' : ''}about ${span(r.wait)}` : r.lucky ? 'ready now (Lucky Day copy)' : r.libby ? 'ready now' : r.digital ? 'instant' : 'today';
 function costBlock(r) {
   if (r.state === 'ok') return `${r.cost === 0 ? 'Free' : r.how === 'credit' ? '1 credit' : money(r.cost)}<small>${waitText(r)}</small>`;
-  return `<small>${r.state === 'loading' ? 'Checking…' : r.state === 'none' ? 'Not available' : r.state === 'todo' ? 'No live price' : 'Wait unknown'}</small>`;
+  return `<small>${r.state === 'loading' ? 'Checking…' : r.state === 'none' ? 'Not available' : r.state === 'todo' ? 'See their site' : 'Wait unknown'}</small>`;
 }
 function form(r) {
   const e = entries[r.id] || {};
@@ -352,15 +386,15 @@ function renderBook() {
       ${rec.picks.length ? `<div class="picks">${rec.picks.map(p => `<div class="pick"><span>${p.label}</span><b>${p.o.cost === 0 ? 'Free' : p.o.how === 'credit' ? '1 credit' : money(p.o.cost)}</b><span>${p.o.store} ${p.o.format.toLowerCase()}, ${waitText(p.o)}</span><span>(${src[p.o.src]})</span></div>`).join('')}</div>
       ${rec.picks.map((p, i) => `<a class="btn${i ? ' two' : ''}" href="${esc(link(p.o, p.o))}" target="_blank" rel="noopener">${store(p.o)}</a>`).join('')}` : ''}
       ${rec.gap ? `<p class="small">${esc(rec.gap)}</p>` : ''}
-      ${rec.ask.length ? `<div class="row">${rec.ask.map(id => `<button class="btn two" type="button" data-jump="${id}">Check ${id === 'audible' ? 'Audible' : 'Kindle'}</button>`).join('')}</div>` : ''}`;
+      ${rec.ask.length && !rec.picks.length ? `<div class="row">${rec.ask.map(id => `<button class="btn two" type="button" data-jump="${id}">Check ${id === 'audible' ? 'Audible' : 'Kindle'}</button>`).join('')}</div>` : ''}`;
   main.innerHTML = `${book.sample ? '<div class="msg"><b>Sample book.</b> These prices and waits are made up. <button class="link" id="real" type="button">Look it up for real</button></div>' : ''}
     <div class="bookhead">${cover(book)}<div><h2>${esc(book.title)}</h2><p class="soft">${esc(book.authors.join(', '))}</p></div></div>
     <section class="answer" aria-live="polite">${answer}</section>
     <fieldset class="speed"><legend>How soon do you want it?</legend><div>${[['now', 'Right now'], ['weeks', 'Within a couple of weeks'], ['norush', 'No rush']].map(([k, t]) => `<button type="button" id="sp-${k}" data-speed="${k}" aria-pressed="${k === speed}">${t}</button>`).join('')}</div></fieldset>
-    <section class="stack"><h2>All your options</h2>${all.map(r => `<div class="opt" id="opt-${r.id}"><div class="top"><div><h3>${r.format}</h3><p>${r.store}</p></div><p class="cost">${costBlock(r)}</p></div>
-      ${r.note && r.state === 'ok' ? `<p>${esc(r.note)}.</p>` : r.why ? `<p>${esc(r.why)}.</p>` : ''}${tag(r)}
-      ${editing === r.id ? form(r) : ''}<div class="row"><a class="btn" href="${esc(link(r, r))}" target="_blank" rel="noopener"${r.state === 'todo' ? ` data-check="${r.id}"` : ''}>${store(r)}</a>
-      ${editing === r.id || book.sample ? '' : `<button class="btn" type="button" data-edit="${r.id}">${entries[r.id] ? 'Change' : r.libby ? 'Enter a wait' : 'Enter price'}</button>`}</div>
+    <section class="stack"><h2>Prices and waits</h2>${[...all.filter(r => r.state !== 'todo'), ...all.filter(r => r.state === 'todo')].map((r, i, l) => `${r.state === 'todo' && l[i - 1]?.state !== 'todo' ? `<div><h2>No live price</h2><p class="soft">${book.sample ? 'This sample leaves these out.' : 'These didn’t give me a price for this book. Tap one to see it on their site.'}</p></div>` : ''}<div class="opt" id="opt-${r.id}"><div class="top"><div><h3>${r.format}</h3><p>${r.store}</p></div><p class="cost">${costBlock(r)}</p></div>
+      ${r.note && r.state === 'ok' ? `<p>${esc(r.note)}.</p>` : r.why ? `<p>${esc(r.why)}.</p>` : r.id === 'audible' && r.state === 'todo' ? `<p>For comparison, a credit costs you about ${money(settings.credit)}.</p>` : ''}${tag(r)}
+      ${editing === r.id ? form(r) : ''}<div class="row"><a class="btn" href="${esc(link(r, r))}" target="_blank" rel="noopener">${store(r)}</a>
+      ${editing === r.id || book.sample ? '' : `<button class="link" type="button" data-edit="${r.id}">${entries[r.id] ? 'Change my entry' : r.state === 'ok' ? `Seeing a different ${r.libby ? 'wait' : 'price'}?` : `Add the ${r.libby ? 'wait' : 'price'} I see`}</button>`}</div>
       ${r.state === 'ok' && r.wait == null && editing !== r.id ? `<button class="btn" type="button" data-today="${r.id}">I can get it today</button>` : ''}</div>`).join('')}
     <p class="small soft">Libby waits are for Maryland’s Digital Library, which Anne Arundel shares. If your Libby app shows a different wait, enter that one.</p></section>
     <button class="btn go big" id="scan" type="button">Scan another book</button>`;
@@ -434,7 +468,6 @@ main.addEventListener('click', e => {
   else if (d.none) saveEntry(d.none, { none: true });
   else if (d.clear) saveEntry(d.clear, null);
   else if ('cancel' in d) edit(null);
-  else if (d.check && !book.sample) setTimeout(() => edit(d.check), 300); // the price box is waiting when you come back
 });
 document.addEventListener('visibilitychange', () => {
   if (view !== 'scan') return;
