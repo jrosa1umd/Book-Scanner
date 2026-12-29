@@ -1,4 +1,4 @@
-import { DEFAULTS, OPTIONS, money, span, readIsbn, shortTitle, matchLibby, authorFrom, sameTitle, audibleDeal, recommend } from './logic.js';
+import { DEFAULTS, OPTIONS, money, span, readIsbn, shortTitle, matchLibby, authorFrom, sameTitle, bookKey, audibleDeal, recommend } from './logic.js';
 
 const LIBRARY = 'maryland'; // Maryland's Digital Library, which Anne Arundel County Public Library belongs to
 const ZXING = 'https://cdn.jsdelivr.net/npm/zxing-wasm@3.1.9/dist/';
@@ -48,32 +48,32 @@ const fromOL = (d, isbn) => {
 // Barnes & Noble's public listing for one ISBN: title, cover, blurb and online price.
 const listings = {};
 const listing = isbn => listings[isbn] ||= getJson(`https://shop.barnesandnoble.com/products/${isbn}.oembed`).catch(e => { delete listings[isbn]; throw e; });
-async function findAuthor(title, blurb) {
-  const q = encodeURIComponent(title);
-  const [a, b] = await Promise.allSettled([getJson(`${OL}title=${q}&fields=title,author_name&limit=20`), libbySearch(title)]);
-  const names = [...(a.value?.docs || []).filter(d => sameTitle(d.title, title)).flatMap(d => d.author_name || []),
-    ...(b.value || []).filter(i => sameTitle(i.title, title)).map(i => i.firstCreatorName)].filter(Boolean);
-  return authorFrom(blurb, names);
-}
+const shopBook = (v, isbn, author) => ({ key: 'isbn:' + isbn, title: shortTitle(v.title), authors: author ? [author] : [], isbn, coverUrl: v.thumbnail_url?.replace(/^\/\//, 'https://') });
 async function byIsbn(isbn) {
   const known = store.get('isbns', {})[isbn];
-  const shop = listing(isbn).then(v => ({ v }), e => ({ e }));
-  if (known) return known;
-  let failed = null;
-  try {
-    const d = (await getJson(`${OL}q=isbn:${isbn}&fields=${FIELDS}&limit=1`))?.docs[0];
-    if (d) return fromOL(d, isbn);
-  } catch (e) { failed = e; }
-  const { v, e } = await shop;
-  if (v?.title) {
-    const title = shortTitle(v.title), author = await findAuthor(title, v.description);
-    return { key: 'isbn:' + isbn, title, authors: author ? [author] : [], isbn, coverUrl: v.thumbnail_url?.replace(/^\/\//, 'https://') };
-  }
+  const shop = listing(isbn), open = getJson(`${OL}q=isbn:${isbn}&fields=${FIELDS}&limit=1`).then(r => r?.docs[0] ? fromOL(r.docs[0], isbn) : null);
+  if (known) { shop.catch(() => {}); open.catch(() => {}); return known; }
+  // Quick route, usually under a second: the store's title, plus an author the library lists for that title and the store's blurb names.
+  const libbyNames = shop.then(async v => v?.title ? (await libbySearch(shortTitle(v.title))).filter(i => sameTitle(i.title, v.title)).map(i => i.firstCreatorName).filter(Boolean) : []);
+  const quick = Promise.all([shop, libbyNames]).then(([v, names]) => {
+    const author = v?.title && authorFrom(v.description, names, false);
+    if (!author) throw new Error('not sure of the author');
+    return shopBook(v, isbn, author);
+  });
+  // Slower route: Open Library, which knows more editions and always names the author.
+  const slow = open.then(b => { if (!b) throw new Error('not listed'); return b; });
+  // Looked up early in case Open Library doesn't have this edition.
+  const openNames = shop.then(async v => v?.title ? ((await getJson(`${OL}title=${encodeURIComponent(shortTitle(v.title))}&fields=title,author_name&limit=20`))?.docs || []).filter(d => sameTitle(d.title, v.title)).flatMap(d => d.author_name || []) : []);
+  openNames.catch(() => {});
+  try { return await Promise.any([quick, slow]); } catch { /* neither was sure, so piece it together below */ }
+
+  const [v, o, a, b] = await Promise.allSettled([shop, open, openNames, libbyNames]);
+  if (v.value?.title) return shopBook(v.value, isbn, authorFrom(v.value.description, [...(a.value || []), ...(b.value || [])]));
   try {
     const g = (await getJson(`https://www.googleapis.com/books/v1/volumes?q=isbn:${isbn}&country=US`))?.items?.[0]?.volumeInfo;
     if (g?.title) return { key: 'isbn:' + isbn, title: shortTitle(g.title), authors: g.authors || [], isbn, coverUrl: g.imageLinks?.thumbnail?.replace('http:', 'https:') };
   } catch { /* a backup source that is often over its free limit */ }
-  if (failed || e) throw failed || e;
+  if (v.reason || o.reason) throw v.reason || o.reason;
   return null;
 }
 // Remember which book an ISBN belongs to once you've told the app.
@@ -137,7 +137,7 @@ function openBook(b, v) {
 }
 function loadBook() {
   const id = ++run; live = {};
-  entries = book.sample ? {} : store.get('entries', {})[book.key] || {};
+  entries = book.sample ? {} : store.get('entries', {})[bookKey(book)] || store.get('entries', {})[book.key] || {};
   if (book.sample) for (const [k, d] of Object.entries(book.data)) live[k] = { state: 'ok', ...d, src: 'sample' };
   else { checkLibby(id); checkPrint(id); }
 }
@@ -229,7 +229,7 @@ function loadScanner() {
   }).catch(e => { zxing = null; throw e; });
 }
 const read = async image => {
-  const found = (await ZXingWASM.readBarcodes(image, { formats: ['EAN13', 'UPCA'], tryHarder: true, maxNumberOfSymbols: 4 })).filter(r => r.isValid).map(r => r.text);
+  const found = (await ZXingWASM.readBarcodes(image, { formats: ['EAN13', 'UPCA'], tryHarder: true, tryInvert: false, maxNumberOfSymbols: 4 })).filter(r => r.isValid).map(r => r.text);
   return found.map(readIsbn).find(r => r.isbn) || (found.length ? { error: 'notbook' } : null);
 };
 function stopCamera() { camRun++; stream?.getTracks().forEach(t => t.stop()); stream = null; }
@@ -265,11 +265,14 @@ async function startCamera() {
       ctx.drawImage(video, (W - w) / 2, (H - h) / 2, w, h, 0, 0, canvas.width, canvas.height);
       const r = await read(ctx.getImageData(0, 0, canvas.width, canvas.height)).catch(() => null);
       if (id !== camRun) return;
-      if (r?.isbn) { navigator.vibrate?.(60); findIsbn(r.isbn); }
-      else if (r) { if (++others === 4) say(NOT_BOOK); } // the ISBN may be the next thing it sees, so don't complain at once
+      if (r?.isbn) {
+        navigator.vibrate?.(60); video.pause();
+        main.querySelector('.cam').insertAdjacentHTML('beforeend', '<p style="position:absolute;inset:0;display:grid;place-content:center;text-align:center;background:#17453be0;color:#ffd98a;font:30px/1.3 Young Serif,Georgia,serif">Got it!<br>Finding your book…</p>');
+        findIsbn(r.isbn);
+      } else if (r) { if (++others === 4) say(NOT_BOOK); } // the ISBN may be the next thing it sees, so don't complain at once
       else if (!warned && Date.now() - began > 10000) { warned = true; say('Still looking. Try more light, or tilt the book to lose the glare.'); }
     }
-    await new Promise(r => setTimeout(r, 80));
+    await new Promise(r => setTimeout(r, 20));
   }
 }
 async function readPhoto(file) {
@@ -373,7 +376,7 @@ function edit(id, jump) {
 }
 function saveEntry(id, e) {
   if (e) entries[id] = { ...e, at: Date.now() }; else delete entries[id];
-  const all = store.get('entries', {}); all[book.key] = entries; store.set('entries', all);
+  const all = store.get('entries', {}); all[bookKey(book)] = entries; store.set('entries', all);
   editing = null; draft = null; main.querySelector('form[data-form]')?.remove(); renderBook();
   main.querySelector('.answer').scrollIntoView({ block: 'center' });
 }
@@ -441,4 +444,4 @@ document.addEventListener('visibilitychange', () => {
 // Phones may reload the page while you're in a store's app, so pick up where you left off.
 let spot = null; try { spot = JSON.parse(sessionStorage.getItem('bookscan:spot')); } catch { /* fine */ }
 if (spot?.book && ['book', 'confirm'].includes(spot.view)) { book = spot.book; loadBook(); speed = spot.speed || 'norush'; go(spot.view, true); } else go('home', true);
-(window.requestIdleCallback || (f => setTimeout(f, 1500)))(() => loadScanner().catch(() => {}));
+setTimeout(() => loadScanner().catch(() => {}), 200); // have the barcode reader ready before you tap Scan

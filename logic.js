@@ -68,13 +68,15 @@ function libbyStatus(i) {
 }
 
 // A store listing gives a title and blurb but no author. Many books share a title, so only trust a name the blurb backs up.
-export function authorFrom(blurb, names) {
+export function authorFrom(blurb, names, guess = true) {
   const text = String(blurb || '').replace(/<[^>]*>/g, ' ').replace(/&nbsp;/g, ' ').replace(/\s+/g, ' ');
   const key = ` ${plain(text)} `, known = names.find(n => plain(n).includes(' ') && key.includes(` ${plain(n)} `));
-  if (known) return known;
+  if (known || !guess) return known || null;
   const word = String.raw`\p{Lu}[\p{L}’'-]+`, first = String.raw`(?:${word}|(?:\p{Lu}\. ?)+)`;
   return text.match(new RegExp(String.raw`\bauthor (?:of [^.]{0,60} )?(${first} ?(?:${first} ?)?${word})`, 'u'))?.[1] || null;
 }
+// The same book gets the same key whichever catalog answered first, so saved prices stay with it.
+export const bookKey = b => `${titleKey(b.title)}|${surname(b.authors?.[0] || '') || ''}`;
 export const sameTitle = (a, b) => titleKey(a) === titleKey(b);
 
 // Audible: a credit against the member price.
