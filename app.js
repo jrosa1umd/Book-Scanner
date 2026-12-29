@@ -454,7 +454,8 @@ async function readPhoto(file) {
 // ---------- The book ----------
 function link(o, r) {
   const q = encodeURIComponent(`${shortTitle(book.title)} ${book.aka || book.authors[0] || ''}`.trim());
-  if (o.libby) return r?.itemId ? `https://${LIBRARY}.overdrive.com/media/${r.itemId}` : `https://${LIBRARY}.overdrive.com/search?query=${q}`;
+  // On a phone, libbyapp.com links open the Libby app if it's installed, and Libby's website if not.
+  if (o.libby) return r?.itemId ? `https://libbyapp.com/library/${LIBRARY}/everything/page-1/${r.itemId}` : `https://libbyapp.com/search/${LIBRARY}/search/query-${q}/page-1`;
   if (live[o.id]?.url) return live[o.id].url;
   if (o.apple) return `https://books.apple.com/us/search?term=${q}`;
   if (o.id === 'audible') return 'https://www.audible.com/search?keywords=' + q;
@@ -495,7 +496,7 @@ function form(r) {
   return `<form data-form="${r.id}" novalidate>${body}<p class="err" id="form-err" role="alert"></p><button class="btn go">Use this</button>
     <div class="row"><button class="link" type="button" data-none="${r.id}">Not available here</button>${entries[r.id] ? `<button class="link" type="button" data-clear="${r.id}">Clear my entry</button>` : ''}<button class="link" type="button" data-cancel>Cancel</button></div></form>`;
 }
-const openStore = o => o.libby ? 'Open library' : 'Open ' + o.store;
+const openStore = o => o.libby ? 'Open Libby' : 'Open ' + o.store;
 const pickLabel = o => o.libby ? (o.wait ? 'Place a hold' : 'Borrow it') : openStore(o);
 function optionRow(r) {
   const open = opened === r.id, mine = entries[r.id], what = r.libby ? 'wait' : 'price';
@@ -522,7 +523,7 @@ function answer(all) {
     ${waiting.length ? '<p class="small">Still checking a few stores…</p>' : rec.gap ? `<p class="small">${esc(rec.gap)} ${rec.ask.map(k => `<button class="link" type="button" data-jump="${k}">${JUMP[k]}</button>`).join(' or ')}</p>` : ''}
     ${rec.shelf ? `<div class="foot2"><p class="small">Barnes & Noble lists print at ${money(rec.shelf.cost)} online. Is it in front of you?</p><button class="link" type="button" data-today="${rec.shelf.id}">I can get it today</button></div>` : ''}
     ${soon ? `<div class="foot2"><a class="link" href="${esc(link(soon.o, soon.o))}" target="_blank" rel="noopener">Read it now: ${cash(soon.o)}</a><p class="small">${esc(facts(soon.o))}</p></div>` : ''}`;
-  const acts = best ? go(link(best.o, best.o), pickLabel(best.o)) : rec.release && libby ? go(link(libby, libby), 'Open library')
+  const acts = best ? go(link(best.o, best.o), pickLabel(best.o)) : rec.release && libby ? go(link(libby, libby), 'Open Libby')
     : rec.ask.map(k => `<button class="btn act" type="button" data-jump="${k}">Check ${JUMP[k]}</button>`).join('');
   return { page, acts };
 }
