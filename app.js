@@ -109,7 +109,7 @@ async function checkPrint(id, release) {
   try {
     const p = await storePrice(book.isbn), at = Date.now();
     if (p) next = release ? { state: 'none', release, why: `The ebook isn’t out yet, so this is probably a preorder at ${money(p.price)}`, src: 'live', at }
-      : { state: 'ok', cost: p.price, wait: null, src: 'live', at, note: 'Online price for the edition you scanned. A store’s price may differ' };
+      : { state: 'ok', cost: p.price, wait: null, src: 'live', at, note: 'Online price. In the store it may differ' };
   } catch { /* the row still offers a link and a place to add the price */ }
   update(id, 'bn-print', next);
 }
@@ -164,7 +164,7 @@ async function checkLibby(id) {
     }
     const at = Date.now();
     next = Object.fromEntries(OPTIONS.filter(o => o.libby).map(o =>
-      [o.id, { ...(find(o.libby) || { state: 'none', why: 'Not in the library’s public catalog. Your Libby app may show more' }), src: 'live', at }]));
+      [o.id, { ...(find(o.libby) || { state: 'none', why: 'Not in the library’s public catalog' }), src: 'live', at }]));
   } catch {
     const e = { state: 'error', why: 'I couldn’t reach Libby just now' };
     next = { 'libby-ebook': e, 'libby-audio': e };
@@ -503,7 +503,7 @@ function optionRow(r) {
   const label = mine ? 'Change my entry' : r.state === 'ok' ? `Seeing a different ${what}?` : `Add the ${what} I see`;
   const say = r.state === 'ok' ? r.note : r.release ? `${r.why}. It comes out ${fullDay(r.release)}` : r.why || (r.id === 'audible' && r.state === 'todo' ? `For comparison, a credit costs you about ${money(settings.credit)}` : '');
   return `<div class="opt" id="opt-${r.id}"><button class="line" type="button" id="row-${r.id}" data-row="${r.id}" aria-expanded="${open}"><span><b>${r.format}</b><small>${[r.store, tag(r)].filter(Boolean).map((x, i) => `<i>${i ? '· ' : ''}${x}</i>`).join(' ')}</small></span><span class="cost">${costBlock(r)}</span></button>
-    ${open ? `<div class="more">${say ? `<p>${esc(say)}.</p>` : ''}${r.old ? '<p>You added this over a week ago, so check it again.</p>' : ''}${editing === r.id ? form(r) : ''}
+    ${open ? `<div class="more">${say ? `<p>${esc(say)}.</p>` : ''}${r.old ? '<p>Over a week old. Check it again.</p>' : ''}${editing === r.id ? form(r) : ''}
       <div class="row"><a class="btn" href="${esc(link(r, r))}" target="_blank" rel="noopener">${openStore(r)}</a>${editing === r.id || book.sample ? '' : `<button class="link" type="button" data-edit="${r.id}">${label}</button>`}</div>
       ${r.state === 'ok' && r.wait == null && editing !== r.id ? `<button class="btn" type="button" data-today="${r.id}">I can get it today</button>` : ''}</div>` : ''}</div>`;
 }
@@ -511,35 +511,36 @@ const JUMP = { audible: 'Audible', kindle: 'Kindle' };
 const cash = o => o.cost === 0 ? 'Free' : o.how === 'credit' ? '1 credit' : money(o.cost);
 function answer(all) {
   const waiting = all.filter(r => r.state === 'loading'), rec = recommend(all, speed, settings);
-  if (waiting.some(r => r.libby)) return { page: '<h1>Checking your library…</h1><p>It could be free there, so I’m waiting for Libby before I answer.</p>', acts: '' };
-  if (waiting.length && !rec.picks.length && !rec.release) return { page: '<h1>Checking stores…</h1><p>This takes a few seconds.</p>', acts: '' };
+  if (waiting.some(r => r.libby)) return { page: '<h1>Checking your library…</h1>', acts: '' };
+  if (waiting.length && !rec.picks.length && !rec.release) return { page: '<h1>Checking stores…</h1>', acts: '' };
   const [best, soon] = rec.picks, old = rec.picks.find(p => p.o.old), libby = all.find(r => r.libby && r.release);
-  const text = rec.release ? `It comes out ${fullDay(rec.release)}. If the library is taking holds, you can place one now for free.` : rec.text;
+  const text = rec.release ? `It comes out ${fullDay(rec.release)}. You may be able to place a free hold now.` : rec.text;
   const go = (href, t) => `<a class="btn act" href="${esc(href)}" target="_blank" rel="noopener">${t}</a>`;
-  const facts = o => [`${o.store} ${o.format.toLowerCase()}`, waitText(o), o.src === 'sample' ? '' : tag(o)].filter(Boolean).join(', ');
+  const facts = o => [waitText(o), o.src === 'sample' ? '' : tag(o)].filter(Boolean).join(' · ');
   const page = `${best ? `<p class="label">${best.label}</p><p class="cash${cash(best.o).length > 6 ? ' long' : ''}">${cash(best.o)}</p>` : ''}
     <h1>${esc(rec.headline)}</h1>${best ? `<p class="small">${esc(facts(best.o))}</p>` : ''}
-    <p>${esc(text)}${old ? ` You added that ${old.o.libby ? 'wait' : 'price'} on ${day(old.o.at)}, so check it again.` : ''}</p>
-    ${waiting.length ? '<p class="small">Still checking a few stores…</p>' : rec.gap ? `<p class="small">${esc(rec.gap)} ${rec.ask.map(k => `<button class="link" type="button" data-jump="${k}">${JUMP[k]}</button>`).join(' or ')}</p>` : ''}
-    ${rec.shelf ? `<div class="foot2"><p class="small">Barnes & Noble lists print at ${money(rec.shelf.cost)} online. Is it in front of you?</p><button class="link" type="button" data-today="${rec.shelf.id}">I can get it today</button></div>` : ''}
-    ${soon ? `<div class="foot2"><a class="link" href="${esc(link(soon.o, soon.o))}" target="_blank" rel="noopener">Read it now: ${cash(soon.o)}</a><p class="small">${esc(facts(soon.o))}</p></div>` : ''}`;
+    <p>${esc(text)}${old ? ` Your ${old.o.libby ? 'wait' : 'price'} is over a week old.` : ''}</p>
+    ${waiting.length ? '<p class="small">Still checking stores…</p>' : rec.gap ? `<p class="small">${esc(rec.gap)} ${rec.ask.map(k => `<button class="link" type="button" data-jump="${k}">${JUMP[k]}</button>`).join(', ')}</p>` : ''}
+    ${rec.shelf ? `<div class="foot2"><button class="link" type="button" data-today="${rec.shelf.id}">I can buy it here for ${money(rec.shelf.cost)}</button></div>` : ''}
+    ${soon ? `<div class="foot2"><a class="link" href="${esc(link(soon.o, soon.o))}" target="_blank" rel="noopener">Read it now: ${cash(soon.o)}</a><p class="small">${esc([`${soon.o.store} ${soon.o.format.toLowerCase()}`, soon.o.src === 'sample' ? '' : tag(soon.o)].filter(Boolean).join(' · '))}</p></div>` : ''}`;
   const acts = best ? go(link(best.o, best.o), pickLabel(best.o)) : rec.release && libby ? go(link(libby, libby), 'Open Libby')
     : rec.ask.map(k => `<button class="btn act" type="button" data-jump="${k}">Check ${JUMP[k]}</button>`).join('');
   return { page, acts };
 }
+// Stores with nothing to compare stay behind one button.
+const tucked = r => r.state === 'todo' || r.state === 'none' && !r.libby && !r.release;
 function renderBook() {
   if (editing && main.querySelector('form[data-form]')) keepDraft();
   if (motion && view === 'book' && main.querySelector('.page')) { dirty = true; return; }
   const focus = document.activeElement?.id, all = rows(), a = answer(all), prices = side === 'prices';
-  const known = all.filter(r => r.state !== 'todo'), rest = all.filter(r => r.state === 'todo');
+  const known = all.filter(r => !tucked(r)), rest = all.filter(tucked);
   const who = book.aka ? `${book.aka} (${book.authors[0]})` : book.authors.join(', ');
   main.innerHTML = `${book.sample ? '<div class="slim"><span>Sample, made-up prices</span><button class="link" id="real" type="button">See real prices</button></div>' : ''}
     <div class="sheet"><section class="page answer"${prices ? ' hidden' : ''} aria-live="polite"><div class="bookhead"><h2>${esc(book.title)}</h2><p>${esc(who)}</p></div>${a.page}<span class="ribbon" aria-hidden="true" style="height:${ribbonAt}%"></span></section>
-    <section class="page prices"${prices ? '' : ' hidden'}><div class="top"><h2>Every way to read it</h2><button class="link" type="button" data-turn="answer">Back</button></div><p class="small">Tap one to open it or change it.</p>
+    <section class="page prices"${prices ? '' : ' hidden'}><div class="top"><h2>Every way to read it</h2><button class="link" type="button" data-turn="answer">Back</button></div>
       <div class="list">${known.map(optionRow).join('')}</div>
-      ${rest.length ? `<button class="btn" type="button" id="more" aria-expanded="${more}">${more ? 'Hide' : 'Show'} ${rest.length} without a live price</button>${more ? `<div class="list">${rest.map(optionRow).join('')}</div>` : ''}` : ''}
-      <p class="small">Libby waits are for Maryland’s Digital Library, which Anne Arundel shares. If your Libby app shows a different wait, add that one.</p></section></div>
-    <div class="dock${prices ? '' : ' stay'}"><fieldset class="speed"><legend>How long can you wait?</legend><div>${[['now', 'Right now'], ['weeks', '2 weeks'], ['norush', 'No rush']].map(([k, t]) => `<button type="button" id="sp-${k}" data-speed="${k}" aria-pressed="${k === speed}">${t}</button>`).join('')}</div></fieldset>
+      ${rest.length ? `<button class="btn" type="button" id="more" aria-expanded="${more}">${more ? 'Show fewer' : `${rest.length} more ${rest.length === 1 ? 'place' : 'places'} to check`}</button>${more ? `<div class="list">${rest.map(optionRow).join('')}</div>` : ''}` : ''}</section></div>
+    <div class="dock${prices ? '' : ' stay'}"><fieldset class="speed"><legend class="sr">How long can you wait?</legend><div>${[['now', 'Right now'], ['weeks', '2 weeks'], ['norush', 'No rush']].map(([k, t]) => `<button type="button" id="sp-${k}" data-speed="${k}" aria-pressed="${k === speed}">${t}</button>`).join('')}</div></fieldset>
     <div class="acts">${a.acts}</div></div>
     <div class="pair"><button class="link" id="turn" type="button" data-turn="${prices ? 'answer' : 'prices'}">${prices ? 'Back to answer' : 'Every price'}</button><button class="link" id="scan" type="button">Scan another</button></div>`;
   if (focus) document.getElementById(focus)?.focus({ preventScroll: true });
@@ -551,7 +552,7 @@ function keepDraft() {
 }
 function edit(id, jump) {
   editing = id; draft = null; main.querySelector('form[data-form]')?.remove();
-  if (id) { opened = id; more ||= rows().find(r => r.id === id).state === 'todo'; }
+  if (id) { opened = id; more ||= tucked(rows().find(r => r.id === id)); }
   const was = opened; if (id && side !== 'prices') turnPage('prices'); else renderBook();
   if (jump) document.getElementById('opt-' + id).scrollIntoView({ block: 'start' });
   (id ? main.querySelector('form[data-form] input, form[data-form] select') : document.getElementById('row-' + was))?.focus({ preventScroll: !!jump });

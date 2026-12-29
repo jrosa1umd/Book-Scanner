@@ -125,9 +125,7 @@ function choose(list, s) {
 const NAME = o => o.libby ? `the ${o.format.toLowerCase()} on Libby`
   : o.id === 'audible' ? 'the Audible audiobook' : o.id === 'kindle' ? 'the Kindle ebook'
   : o.format === 'Print' ? 'the print copy at Barnes & Noble' : `the ${o.format.toLowerCase()} from ${o.store}`;
-const COST = o => o.cost === 0 ? 'free' : o.how === 'credit' ? `1 credit (about ${money(o.cost)})` : money(o.cost);
 const DO = o => o.libby ? (o.wait ? 'Place a hold on ' : 'Borrow ') + NAME(o) : 'Get ' + NAME(o);
-const up = t => t[0].toUpperCase() + t.slice(1);
 
 // rows: every option with state 'ok' | 'none' | 'todo' | 'unknown' | 'loading' | 'error'
 export function recommend(rows, speed, s) {
@@ -143,9 +141,9 @@ export function recommend(rows, speed, s) {
   let lateText = '';
   if (lateLibby) {
     const w = lateLibby.wait, months = `${s.months} ${s.months === 1 ? 'month' : 'months'}`;
-    lateText = `Libby has the ${lateLibby.format.toLowerCase()} free, but the wait is ` + (speed === 'now' ? `about ${span(w)}.`
-      : speed === 'weeks' ? `about ${w < 60 ? w + ' days' : span(w)}.`
-      : `${Math.round(w / 30.4) <= s.months ? `just over ${months}` : `about ${span(w)}`}, past your ${s.months}-month limit. A hold is free, so you could still place one.`);
+    lateText = `Libby’s free ${lateLibby.format.toLowerCase()} is ` + (speed === 'now' ? `about ${span(w)} away.`
+      : speed === 'weeks' ? `about ${w < 60 ? w + ' days' : span(w)} away.`
+      : `${Math.round(w / 30.4) <= s.months ? `just over ${months}` : `about ${span(w)}`} away, past your limit.`);
   }
   const unreachable = rows.some(r => r.libby && r.state === 'error');
   const shelf = ok.find(r => r.wait == null), offShelf = shelf && !inTime.includes(shelf) ? shelf : null;
@@ -157,10 +155,10 @@ export function recommend(rows, speed, s) {
     if (release && !best) return { picks: [], ask: [], release, headline: 'It isn’t out yet', text: '', gap: '' };
     return {
       picks: [], ask, shelf: offShelf, gap: '',
-      headline: ask.length ? 'Check a price to get your answer' : todo.length ? 'Nothing fits yet' : 'Nothing fits that timing',
-      text: [lateText || (unreachable ? 'I couldn’t reach Libby just now. Open it below and add the wait you see.' : gone ? 'I didn’t find a copy to borrow.' : ''),
-        early ? `Barnes & Noble has print for ${money(best.cost)}. See if ${askNames} can beat it.` : ask.length ? `${askNames} ${ask.length > 1 ? 'don’t' : 'doesn’t'} share prices with me, so take a look and add what you see.`
-          : todo.length ? 'Add another price below, or choose a longer wait.' : 'Try choosing a longer wait.'].filter(Boolean).join(' '),
+      headline: ask.length ? 'Check a price first' : todo.length ? 'Nothing fits yet' : 'Nothing fits that timing',
+      text: [lateText || (unreachable ? 'I couldn’t reach Libby just now.' : gone ? 'No library copy.' : ''),
+        early ? `Print is ${money(best.cost)}. ${askNames} might beat it.` : ask.length ? `Tap one and add the price you see.`
+          : todo.length ? 'Add a price, or choose a longer wait.' : 'Try a longer wait.'].filter(Boolean).join(' '),
     };
   }
 
@@ -168,21 +166,17 @@ export function recommend(rows, speed, s) {
   // "Best value" is only a fair claim when it's free or the other ebook and audiobook prices are in.
   const name = best.cost > 0 && ask.length ? 'Cheapest so far' : 'Best value';
   const picks = two ? [{ label: name, o: best }, { label: 'Read it now', o: soon }]
-    : [{ label: best.wait === 0 ? name + ', ready now' : name, o: best }];
-  const t = [];
-  if (two) t.push(`${best.wait == null ? 'Waiting for it to arrive' : `Waiting about ${span(best.wait)}`} saves you ${ask.length ? 'up to ' : ''}${money(soon.cost - best.cost)}.`);
-  else if (best.cost === 0) t.push(best.wait ? 'It’s free if you can wait.' : 'It’s free and ready now, so there’s no need to check prices.');
-  else t.push(lateText || (ask.length ? 'It’s the lowest price I could check.' : 'It’s the lowest price that fits your timing.'));
-  const sale = [best, two && soon].find(o => o && o.how === 'cash' && o.regular > o.cost);
-  if (sale) t.push(`Audible has it for ${Math.round((1 - sale.cost / sale.regular) * 100)}% off.`);
-  if (!best.digital) {
-    const d = choose(inTime.filter(o => o.digital), s);
-    t.push(d ? `I’d normally pick an ebook or audiobook, but print is ${money(d.cost - best.cost)} cheaper.` : 'Print is the only option so far that fits.');
-  }
-  const over = [...new Set([best, two && soon])].filter(o => o && o.cost > s.max);
-  if (over.length) t.push(`${up(NAME(over[0]))} is over your ${money(s.max)} limit.`);
-  if (unreachable) t.push('I couldn’t reach Libby, so check it yourself. It may be free there.');
-  const paid = best.cost > 0 || two, free = best.cost === 0 && best.wait === 0;
-  const gap = ask.length && !free ? `${askNames} ${ask.length > 1 ? 'don’t' : 'doesn’t'} share prices with me. ${paid ? 'One could be cheaper:' : 'Want it sooner? Take a look:'}` : '';
-  return { picks, headline: DO(best), text: t.join(' '), gap: ask.length === 1 ? gap.replace('One could', 'It could') : gap, ask: gap ? ask : [], shelf: best.cost > 0 ? offShelf : null };
+    : [{ label: name, o: best }];
+  // One short reason, plus a warning only when something needs your attention.
+  const sale = best.how === 'cash' && best.regular > best.cost && Math.round((1 - best.cost / best.regular) * 100);
+  const d = !best.digital && choose(inTime.filter(o => o.digital), s);
+  const t = [two ? `Waiting saves you ${ask.length ? 'up to ' : ''}${money(soon.cost - best.cost)}.`
+    : best.cost === 0 ? (best.wait ? 'Free if you can wait.' : 'Nothing beats free.')
+    : d ? `Print is ${money(d.cost - best.cost)} cheaper than ${d.format === 'Ebook' ? 'the ebook' : 'the audiobook'}.`
+    : lateText || (sale ? `That’s ${sale}% off.` : !best.digital ? 'It’s the only option so far.' : ask.length ? 'Lowest price I could check.' : 'Lowest price in time.')];
+  if (best.cost > s.max) t.push(`It’s over your ${money(s.max)} limit.`);
+  else if (two && soon.cost > s.max) t.push(`Reading it now is over your ${money(s.max)} limit.`);
+  if (unreachable) t.push('I couldn’t reach Libby, so check there first.');
+  const gap = ask.length && !(best.cost === 0 && best.wait === 0) ? 'Not checked:' : '';
+  return { picks, headline: DO(best), text: t.join(' '), gap, ask: gap ? ask : [], shelf: best.cost > 0 ? offShelf : null };
 }
