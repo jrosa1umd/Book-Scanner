@@ -38,12 +38,13 @@ export function readIsbn(raw) {
     if (check13(s.slice(0, 12)) !== +s[12]) return { error: 'typo' };
     return /^97[89]/.test(s) ? { isbn: s } : { error: 'notbook' };
   }
+  if (/^97[89]\d{8,9}$/.test(s) || /^97[89]\d{11,}$/.test(s)) return { error: 'typo' }; // a digit missing or extra
   if (/^\d{12}$/.test(s)) return { error: 'notbook' };
   return { error: 'notisbn' };
 }
 const check13 = b => (10 - [...b].reduce((t, c, i) => t + c * (i % 2 ? 3 : 1), 0) % 10) % 10;
 
-const plain = s => (s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
+export const plain = s => (s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
   .replace(/&/g, ' and ').replace(/['’]/g, '').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
 export const shortTitle = t => (t || '').split(/\s*[:(\[]/)[0].trim() || t || '';
 const titleKey = t => plain(shortTitle(t)).replace(/^(the|a|an) /, '');
@@ -54,7 +55,7 @@ export function matchLibby(items, book, type) {
   const titles = [book.title, book.workTitle].filter(Boolean).map(titleKey);
   const names = (book.authors || []).map(surname).filter(Boolean);
   const hits = items.filter(i => i.type?.id === type && titles.includes(titleKey(i.title)) &&
-    (i.creators || [{ name: i.firstCreatorName }]).some(c => names.some(n => plain(c.name).split(' ').includes(n))));
+    (i.creators || [{ name: i.firstCreatorName }]).some(c => names.some(n => plain(c.name).split(' ').includes(n)) || plain(c.name) === plain(book.aka || '-')));
   const english = hits.filter(i => (i.languages || []).some(l => l.id === 'en'));
   return (english.length ? english : hits).map(libbyStatus).sort((a, b) => rank(a) - rank(b))[0] || null;
 }
@@ -62,19 +63,20 @@ const rank = s => (s.abridged ? 1e6 : 0) + (s.state === 'ok' ? s.wait : s.state 
 
 function libbyStatus(i) {
   const base = { itemId: i.id, abridged: /^abridged/i.test(i.edition || '') };
+  if (Date.parse(i.publishDate) > Date.now()) return { ...base, state: 'none', release: i.publishDate, why: 'It isn’t out yet, but the library lists it' };
   if (i.luckyDayAvailableCopies > 0) return { ...base, state: 'ok', cost: 0, wait: 0, lucky: true };
   if (i.isAvailable || i.availabilityType === 'always') return { ...base, state: 'ok', cost: 0, wait: 0 };
-  if (!i.ownedCopies) return { ...base, state: 'none', why: 'The library lists it but has no copies yet' };
+  if (!i.ownedCopies) return { ...base, state: 'none', why: 'The library lists it but has no copies right now' + (i.isHoldable ? '. You can still place a hold' : '') };
   if (i.estimatedWaitDays == null) return { ...base, state: 'unknown', why: 'The library has it but gave no wait time' };
   return { ...base, state: 'ok', cost: 0, wait: i.estimatedWaitDays };
 }
 
 // Apple lists bundles, summaries and look-alikes next to the real book, so the title and author must both match.
 export function matchApple(items, book, today = Date.now()) {
-  const titles = [book.title, book.workTitle].filter(Boolean).map(titleKey), names = (book.authors || []).filter(surname);
+  const titles = [book.title, book.workTitle].filter(Boolean).map(titleKey), names = [...(book.authors || []), book.aka].filter(surname);
   const hit = items.find(i => {
     const t = i.trackName || i.collectionName || '', cost = i.price ?? i.collectionPrice;
-    return titles.includes(titleKey(t)) && !/bundle|box(ed)? set|collection|omnibus|\d ?(in|-) ?\d|books \d|summary|study guide|analysis|workbook|sampler|preview|excerpt|\babridged/i.test(t) &&
+    return titles.includes(titleKey(t)) && !/bundle|box(ed)? set|collection|omnibus|\d ?(in|-) ?\d|books \d|summary|study guide|analysis|workbook|sampler|preview|excerpt|\babridged|\d+ of \d+|dramati[sz]|graphic novel|(spanish|french|german|italian|portuguese) edition|edici[oó]n/i.test(t) &&
       names.some(n => { const w = plain(i.artistName).split(' '); return w.includes(surname(n)) && w.some(x => x[0] === plain(n)[0]); }) && i.currency === 'USD' && cost >= 0 && !(Date.parse(i.releaseDate) > today);
   });
   return hit ? { cost: hit.price ?? hit.collectionPrice, url: hit.trackViewUrl || hit.collectionViewUrl } : null;
@@ -87,6 +89,13 @@ export function authorFrom(blurb, names, guess = true) {
   if (known || !guess) return known || null;
   const word = String.raw`\p{Lu}[\p{L}’'-]+`, first = String.raw`(?:${word}|(?:\p{Lu}\. ?)+)`;
   return text.match(new RegExp(String.raw`\bauthor (?:of [^.]{0,60} )?(${first} ?(?:${first} ?)?${word})`, 'u'))?.[1] || null;
+}
+// Puts the book you most likely meant first: the exact title, alone or followed by its author.
+export function rankHits(list, q) {
+  const key = titleKey(q), words = plain(q).split(' '), seen = new Set();
+  const score = b => titleKey(b.title) === key ? 2 : titleKey(b.title) && ` ${key} `.includes(` ${titleKey(b.title)} `) && words.includes(surname(b.authors[0] || '')) ? 2 : 0;
+  return list.map((b, i) => [b, score(b) - (/^(summary|study guide|analysis|workbook|sparknotes)\b/i.test(b.title) || !b.authors.length ? 3 : 0), i])
+    .sort((a, b) => b[1] - a[1] || a[2] - b[2]).map(x => x[0]).filter(b => !seen.has(bookKey(b)) && seen.add(bookKey(b)));
 }
 // The same book gets the same key whichever catalog answered first, so saved prices stay with it.
 export const bookKey = b => `${titleKey(b.title)}|${surname(b.authors?.[0] || '') || ''}`;
@@ -129,41 +138,41 @@ export function recommend(rows, speed, s) {
   const todo = rows.filter(r => r.state === 'todo');
   const best = choose(inTime, s), soon = choose(inTime.filter(r => r.wait === 0), s);
   const ask = todo.filter(r => ['audible', 'kindle'].includes(r.id)).map(r => r.id);
+  const askNames = ask.map(id => id === 'audible' ? 'Audible' : 'Kindle').join(' and ');
   const lateLibby = late.filter(r => r.libby).sort((a, b) => a.wait - b.wait)[0];
-  const limitText = speed === 'now' ? 'you want it right now' : speed === 'weeks' ? 'you want it within 2 weeks'
-    : `your limit is ${s.months} ${s.months === 1 ? 'month' : 'months'}`;
-  const lateText = lateLibby ? `Libby has the ${lateLibby.format.toLowerCase()} free, but the wait is about ${span(lateLibby.wait)} and ${limitText}.` : '';
-
-  const shelf = ok.find(r => r.wait == null);
-  const shelfText = shelf && !inTime.includes(shelf) ? `Barnes & Noble lists print at ${money(shelf.cost)}. If it’s in front of you, tap “I can get it today” below.` : '';
+  let lateText = '';
+  if (lateLibby) {
+    const w = lateLibby.wait, months = `${s.months} ${s.months === 1 ? 'month' : 'months'}`;
+    lateText = `Libby has the ${lateLibby.format.toLowerCase()} free, but the wait is ` + (speed === 'now' ? `about ${span(w)}.`
+      : speed === 'weeks' ? `about ${w < 60 ? w + ' days' : span(w)}.`
+      : `${Math.round(w / 30.4) <= s.months ? `just over ${months}` : `about ${span(w)}`}, past your ${s.months}-month limit. A hold is free, so you could still place one.`);
+  }
+  const unreachable = rows.some(r => r.libby && r.state === 'error');
+  const shelf = ok.find(r => r.wait == null), offShelf = shelf && !inTime.includes(shelf) ? shelf : null;
   // Don't settle for a print price before an ebook or audiobook price has been checked.
   const early = best && !best.digital && best.src === 'live' && ask.length && !inTime.some(r => r.digital);
 
   if (!best || early) {
-    const libbyGone = rows.filter(r => r.libby).every(r => r.state === 'none');
+    const release = rows.find(r => r.release)?.release, gone = rows.filter(r => r.libby).every(r => r.state === 'none');
+    if (release && !best) return { picks: [], ask: [], release, headline: 'It isn’t out yet', text: '', gap: '' };
     return {
-      picks: [], ask,
+      picks: [], ask, shelf: offShelf, gap: '',
       headline: ask.length ? 'Check a price to get your answer' : todo.length ? 'Nothing fits yet' : 'Nothing fits that timing',
-      text: [lateText || (rows.some(r => r.state === 'error') ? 'I couldn’t reach Libby just now. Open your library below and enter the wait you see.' : libbyGone ? 'Your library doesn’t have a copy to borrow.' : ''),
-        early ? `Barnes & Noble has print for ${money(best.cost)}. Check Audible or Kindle to see if they beat it.` : shelfText,
-        early ? '' : ask.length ? 'Look at Audible or Kindle next and enter what you see.' : todo.length ? 'Enter another price below, or choose a longer wait.' : 'Try choosing a longer wait.'].filter(Boolean).join(' '),
+      text: [lateText || (unreachable ? 'I couldn’t reach Libby just now. Open it below and add the wait you see.' : gone ? 'I didn’t find a copy to borrow.' : ''),
+        early ? `Barnes & Noble has print for ${money(best.cost)}. See if ${askNames} can beat it.` : ask.length ? `${askNames} ${ask.length > 1 ? 'don’t' : 'doesn’t'} share prices with me, so take a look and add what you see.`
+          : todo.length ? 'Add another price below, or choose a longer wait.' : 'Try choosing a longer wait.'].filter(Boolean).join(' '),
     };
   }
 
-  const missed = rows.some(r => r.state === 'error') ? 'I couldn’t reach Libby, so check it yourself. It may be free there.' : '';
   const two = soon && best.wait !== 0 && soon.cost > best.cost;
-  const picks = two ? [{ label: 'Best value', o: best }, { label: 'Read it now', o: soon }]
-    : [{ label: best.wait === 0 ? 'Best value, and you can have it now' : 'Best value', o: best }];
+  // "Best value" is only a fair claim when it's free or the other ebook and audiobook prices are in.
+  const name = best.cost > 0 && ask.length ? 'Cheapest so far' : 'Best value';
+  const picks = two ? [{ label: name, o: best }, { label: 'Read it now', o: soon }]
+    : [{ label: best.wait === 0 ? name + ', ready now' : name, o: best }];
   const t = [];
-  if (two) {
-    t.push(`${best.wait == null ? 'If you can wait for it to arrive' : `If you can wait about ${span(best.wait)}`}, ${best.libby ? 'borrow' : 'get'} ${NAME(best)}${best.cost ? ' for ' + COST(best) : ' for free'}.`,
-      `If you want it right away, get ${NAME(soon)} for ${COST(soon)}.`, `Waiting saves you ${money(soon.cost - best.cost)}.`);
-  } else if (best.cost === 0) {
-    t.push(best.wait ? `It’s free, with a wait of about ${span(best.wait)}.` : 'It’s free and ready now, so there’s no need to check prices.');
-  } else {
-    t.push(`${up(NAME(best))} costs ${COST(best)}${best.wait ? ` and takes about ${span(best.wait)}` : best.wait === 0 ? ' and you can have it now' : ''}.`);
-    if (lateText) t.push(lateText);
-  }
+  if (two) t.push(`${best.wait == null ? 'Waiting for it to arrive' : `Waiting about ${span(best.wait)}`} saves you ${ask.length ? 'up to ' : ''}${money(soon.cost - best.cost)}.`);
+  else if (best.cost === 0) t.push(best.wait ? 'It’s free if you can wait.' : 'It’s free and ready now, so there’s no need to check prices.');
+  else t.push(lateText || (ask.length ? 'It’s the lowest price I could check.' : 'It’s the lowest price that fits your timing.'));
   const sale = [best, two && soon].find(o => o && o.how === 'cash' && o.regular > o.cost);
   if (sale) t.push(`Audible has it for ${Math.round((1 - sale.cost / sale.regular) * 100)}% off.`);
   if (!best.digital) {
@@ -172,11 +181,8 @@ export function recommend(rows, speed, s) {
   }
   const over = [...new Set([best, two && soon])].filter(o => o && o.cost > s.max);
   if (over.length) t.push(`${up(NAME(over[0]))} is over your ${money(s.max)} limit.`);
-
-  let gap = '';
-  if (best.cost > 0 && todo.length) gap = `No live price from: ${[...new Set(todo.map(r => r.store + ' ' + r.format.toLowerCase()))].join(', ')}. One of these could be cheaper.`;
-  else if (best.wait > 0 && !soon && ask.length) gap = 'Want it sooner? Enter an Audible or Kindle price to compare.';
-  if (shelfText && best.cost > 0) gap = `${gap} ${shelfText}`.trim();
-  if (missed) t.push(missed);
-  return { picks, headline: DO(best), text: t.join(' '), gap, ask: gap ? ask : [] };
+  if (unreachable) t.push('I couldn’t reach Libby, so check it yourself. It may be free there.');
+  const paid = best.cost > 0 || two, free = best.cost === 0 && best.wait === 0;
+  const gap = ask.length && !free ? `${askNames} ${ask.length > 1 ? 'don’t' : 'doesn’t'} share prices with me. ${paid ? 'One could be cheaper:' : 'Want it sooner? Take a look:'}` : '';
+  return { picks, headline: DO(best), text: t.join(' '), gap: ask.length === 1 ? gap.replace('One could', 'It could') : gap, ask: gap ? ask : [], shelf: best.cost > 0 ? offShelf : null };
 }

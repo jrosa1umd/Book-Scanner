@@ -1,21 +1,21 @@
 <!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="version" content="5">
+<meta name="version" content="6">
 <title>Book Scanner</title>
 <meta name="description" content="Scan a book and find the cheapest good way to read it.">
 <meta name="theme-color" content="#17453b">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2317453b'/%3E%3Cpath d='M7 8h8v16H7zM17 8h8v16h-8z' fill='%23ffd98a'/%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;600;700&family=Young+Serif&display=swap">
-<link rel="stylesheet" href="style.css?v=5">
+<link rel="stylesheet" href="style.css?v=6">
 </head><body>
-<header><button id="home" type="button">Book Scanner</button><button id="open-settings" type="button">My numbers</button></header>
+<header><button id="home" type="button">Book Scanner</button><button id="open-settings" type="button">Settings</button></header>
 <div class="awning" aria-hidden="true"></div>
 <main id="main" tabindex="-1"></main>
 <dialog id="settings" aria-labelledby="set-title"><form method="dialog" id="set-form"></form></dialog>
 <noscript>This app needs JavaScript turned on.</noscript>
-<p style="text-align:center;margin:0;padding:0 16px 28px;font-size:15px;color:#5a655c">Version 5</p>
+<p style="text-align:center;margin:0;padding:0 16px 28px;font-size:.9375rem;color:#5a655c">Version 6</p>
 <script>
 // Phones can hold on to an old copy. Ask the site which version is current and switch to it if this one is behind.
 {
@@ -31,6 +31,6 @@
   document.addEventListener('visibilitychange', () => { if (!document.hidden && !document.querySelector('.answer, video, #confirm')) check(); });
 }
 </script>
-<script type="importmap">{"imports":{"./logic.js":"./logic.js?v=5"}}</script>
-<script type="module" src="app.js?v=5"></script>
+<script type="importmap">{"imports":{"./logic.js":"./logic.js?v=6"}}</script>
+<script type="module" src="app.js?v=6"></script>
 </body></html>
