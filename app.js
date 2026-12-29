@@ -1,4 +1,5 @@
 import { DEFAULTS, OPTIONS, money, span, readIsbn, shortTitle, matchLibby, matchApple, authorFrom, sameTitle, bookKey, plain, rankHits, audibleDeal, recommend } from './logic.js';
+import { HOME_THEME, PLAIN_THEME, themeFrom, themeFromHex } from './colors.js';
 
 const LIBRARY = 'maryland'; // Maryland's Digital Library, which Anne Arundel County Public Library belongs to
 const ZXING = 'https://cdn.jsdelivr.net/npm/zxing-wasm@3.1.9/dist/';
@@ -14,15 +15,15 @@ const settings = { ...DEFAULTS, ...store.get('settings', {}) };
 const day = t => new Date(t).toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
 
 const SAMPLES = [
-  { key: 'sample-1', sample: true, title: 'The Housemaid', authors: ['Freida McFadden'], cover: 14653835, kind: 'Thriller',
+  { key: 'sample-1', sample: true, theme: { ground: '#16227a', ink: '#f1effb', ribbon: '#e3f04b' }, title: 'The Housemaid', authors: ['Freida McFadden'], cover: 14653835, kind: 'Thriller',
     data: { 'libby-ebook': { cost: 0, wait: 14 }, 'libby-audio': { cost: 0, wait: 270 }, audible: { price: 4, regular: 20, credit: true }, kindle: { cost: 9.99, wait: 0 }, 'amazon-paper': { cost: 11, wait: 2 } } },
-  { key: 'sample-2', sample: true, title: 'Beach Read', authors: ['Emily Henry'], cover: 9426296, kind: 'Romance',
+  { key: 'sample-2', sample: true, theme: { ground: '#ffc9bd', ink: '#3d0b22', ribbon: '#f4796b' }, title: 'Beach Read', authors: ['Emily Henry'], cover: 9426296, kind: 'Romance',
     data: { 'libby-ebook': { cost: 0, wait: 0 }, 'libby-audio': { cost: 0, wait: 21 }, audible: { price: 13, credit: true }, kindle: { cost: 11.99, wait: 0 }, 'bn-print': { cost: 19, wait: 0 } } },
-  { key: 'sample-3', sample: true, title: 'The Silent Patient', authors: ['Alex Michaelides'], cover: 14656934, kind: 'Thriller',
+  { key: 'sample-3', sample: true, theme: { ground: '#0e3f38', ink: '#eaf6f1', ribbon: '#f7a8cb' }, title: 'The Silent Patient', authors: ['Alex Michaelides'], cover: 14656934, kind: 'Thriller',
     data: { 'libby-ebook': { cost: 0, wait: 400 }, 'libby-audio': { cost: 0, wait: 240 }, audible: { price: 18.5, credit: true }, kindle: { cost: 14.99, wait: 0 }, 'amazon-paper': { cost: 8.5, wait: 2 }, 'bn-print': { cost: 18.99, wait: 0 } } },
 ];
 
-let book = null, live = {}, entries = {}, speed = 'norush', editing = null, draft = null, run = 0, opened = null, more = false;
+let book = null, live = {}, entries = {}, speed = 'norush', editing = null, draft = null, run = 0, opened = null, more = false, side = 'answer';
 const WEEK = 6048e5, sleep = ms => new Promise(r => setTimeout(r, ms));
 const fullDay = t => new Date(t).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
 
@@ -91,7 +92,7 @@ async function byWords(q) {
   const [lib, open] = await Promise.allSettled([libbySearch(q), getJson(`${OL}q=${encodeURIComponent(q)}&fields=key,title,author_name,cover_i,first_publish_year&limit=15`)]);
   if (lib.reason && open.reason) throw open.reason;
   const mine = (lib.value || []).filter(i => i.firstCreatorName && (i.languages || []).some(l => l.id === 'en') && words.every(w => plain(`${i.title} ${i.firstCreatorName}`).includes(w)))
-    .slice(0, 12).map(i => ({ key: 'libby:' + i.id, title: shortTitle(i.title), authors: [i.firstCreatorName], coverUrl: i.covers?.cover150Wide?.href }));
+    .slice(0, 12).map(i => ({ key: 'libby:' + i.id, title: shortTitle(i.title), authors: [i.firstCreatorName], coverUrl: i.covers?.cover300Wide?.href || i.covers?.cover150Wide?.href, color: i.covers?.cover150Wide?.primaryColor?.hex }));
   const list = rankHits([...mine.slice(0, 5), ...(open.value?.docs || []).map(d => fromOL(d)), ...mine.slice(5)], q).slice(0, 8);
   if (!list.length && (lib.reason || open.reason)) throw lib.reason || open.reason;
   return list;
@@ -170,7 +171,8 @@ async function checkLibby(id) {
   }
   if (id !== run) return;
   Object.assign(live, next);
-  const ebook = next['libby-ebook'];
+  const ebook = next['libby-ebook'], seen = items.find(i => i.id === (ebook.itemId || next['libby-audio'].itemId));
+  if (!b.theme && !b.color) { b.color = seen?.covers?.cover150Wide?.primaryColor?.hex; paint(); }
   checkNook(id, items.find(i => i.id === ebook.itemId), ebook.release);
   checkPrint(id, ebook.release);
   if (view === 'book') renderBook();
@@ -185,10 +187,10 @@ function go(v, replace) {
   history[replace ? 'replaceState' : 'pushState'](here(), '');
 }
 function show(v) {
-  stopCamera(); look++; finding = false;
+  stopCamera(); look++; finding = false; stopMotion();
   if ((v === 'confirm' || v === 'book') && !book || v === 'results' && !hits.length) v = 'home';
-  view = v; editing = null; draft = null; opened = null; more = false;
-  screens[v]();
+  view = v; editing = null; draft = null; opened = null; more = false; side = 'answer'; ribbonAt = 0;
+  paint(); screens[v]();
   scrollTo(0, 0); main.focus({ preventScroll: true });
   saveSpot();
 }
@@ -200,9 +202,11 @@ addEventListener('popstate', e => {
   show(s.v || 'home');
 });
 function saveSpot() { try { sessionStorage.setItem('bookscan:spot', JSON.stringify({ view, book, speed })); } catch { /* fine */ } }
-function openBook(b, v) {
+function openBook(b, v, tapped) {
   book = b; speed = 'norush';
+  const from = v === 'book' ? coverSpot(tapped) : null;
   loadBook(); go(v, view === 'scan');
+  if (from) openCover(from);
 }
 // The print price belongs to the exact edition you scanned; everything else belongs to the book.
 const printKey = () => book.isbn ? 'isbn:' + book.isbn : bookKey(book);
@@ -215,10 +219,85 @@ function loadBook() {
   checkLibby(id); for (const o of OPTIONS) if (o.apple) checkApple(id, o);
 }
 
+// ---------- Color and motion ----------
+// Where the colors come from: the cover itself, then the main color the library lists for it, then a plain set.
+const root = document.documentElement, palettes = {};
+const coverSrc = (b, size) => b.coverUrl || (b.cover && `https://covers.openlibrary.org/b/id/${b.cover}-${size}.jpg`);
+function paint() {
+  const b = ['book', 'confirm'].includes(view) ? book : null;
+  const t = !b ? (view === 'scan' ? PLAIN_THEME : HOME_THEME) : b.theme || (b.color ? themeFromHex(b.color) : PLAIN_THEME);
+  for (const k of ['ground', 'ink', 'ribbon']) root.style.setProperty('--' + k, t[k]);
+  document.querySelector('meta[name=theme-color]').content = t.ground;
+  document.getElementById('home').hidden = view === 'home';
+  if (b && !b.theme) readColors(b);
+}
+async function readColors(b) {
+  const src = coverSrc(b, 'M');
+  if (!src) return;
+  const t = await (palettes[src] ||= new Promise(done => {
+    const img = new Image(); img.crossOrigin = 'anonymous';
+    img.onerror = () => done(null);
+    img.onload = () => {
+      if (img.naturalWidth < 20) return done(null); // a blank stand-in, not a cover
+      try {
+        const c = document.createElement('canvas'); c.width = 40; c.height = 60;
+        const x = c.getContext('2d'); x.drawImage(img, 0, 0, 40, 60); done(themeFrom(x.getImageData(0, 0, 40, 60).data));
+      } catch { done(null); }
+    };
+    img.src = src + (src.includes('?') ? '&' : '?') + 'colors'; // its own address, so a copy saved without permission to read it isn't reused
+  }));
+  if (!t || b.theme) return;
+  b.theme = t;
+  if (b === book) { paint(); saveSpot(); }
+}
+const still = matchMedia('(prefers-reduced-motion: reduce)');
+let motion = null, dirty = false, ribbonAt = 0;
+function stopMotion() { const m = motion; motion = null; dirty = false; m?.forEach(x => x.remove()); }
+// Lays a copy of something over the page, in the same spot, so it can move while the real page waits underneath.
+function lift(el, r, z) {
+  const c = el.cloneNode(true);
+  c.removeAttribute('id'); c.querySelectorAll('[id]').forEach(x => x.removeAttribute('id'));
+  c.setAttribute('aria-hidden', 'true'); c.inert = true; c.hidden = false; c.classList.add('lifted');
+  Object.assign(c.style, { left: r.left + 'px', top: r.top + 'px', width: r.width + 'px', height: r.height + 'px', zIndex: z });
+  document.body.append(c);
+  return c;
+}
+const EASE = { duration: 900, easing: 'cubic-bezier(.6,.05,.25,1)', fill: 'forwards' };
+function settle(copies, last) {
+  motion = copies;
+  last.finished.then(() => { if (motion !== copies) return; const again = dirty; stopMotion(); if (view === 'book') again ? renderBook() : moveRibbon(); }, () => {});
+}
+function coverSpot(el = main.querySelector('.confirm')) {
+  const c = el?.querySelector('.cover');
+  return c && !still.matches ? { el: c, r: c.getBoundingClientRect() } : null;
+}
+// The cover you just tapped swings open on its hinge, and the page inside grows to fill the screen.
+function openCover({ el, r }) {
+  const page = main.querySelector('.page:not([hidden])'), to = page.getBoundingClientRect(), copy = lift(el, r, 5);
+  const x = to.left - r.left, y = to.top + to.height / 2 - r.top - r.height / 2, w = to.width / r.width, h = to.height / r.height;
+  page.animate([{ transform: `translate(${-x}px,${-y}px) scale(${1 / w},${1 / h})` }, { transform: 'translate(0,0) scale(1,1)' }], { ...EASE, fill: 'none' });
+  settle([copy], copy.animate([{ transform: 'translate(0,0) scale(1,1) perspective(1400px) rotateY(0deg)' }, { transform: `translate(${x}px,${y}px) scale(${w},${h}) perspective(1400px) rotateY(-115deg)` }], EASE));
+}
+const SHUT = 'perspective(1400px) rotateY(0deg)', OPEN = 'perspective(1400px) rotateY(-115deg)';
+function turnPage(to) {
+  if (side === to) return renderBook();
+  stopMotion(); scrollTo(0, 0);
+  const sheet = () => main.querySelector('.page:not([hidden])'), old = sheet(), r = old.getBoundingClientRect();
+  if (still.matches) { side = to; return renderBook(); }
+  const under = lift(old, r, 4);
+  side = to; renderBook();
+  if (to === 'prices') return settle([under], under.animate([{ transform: SHUT }, { transform: OPEN }], EASE));
+  const next = sheet(), over = lift(next, next.getBoundingClientRect(), 5);
+  settle([under, over], over.animate([{ transform: OPEN }, { transform: SHUT }], EASE));
+}
+// The ribbon is as long as you're willing to wait.
+const RIBBON = { now: 24, weeks: 56, norush: 92 };
+function moveRibbon() { ribbonAt = RIBBON[speed]; const r = main.querySelector('.ribbon'); if (r) requestAnimationFrame(() => { r.style.height = ribbonAt + '%'; }); }
+
 // ---------- Home ----------
 let hits = [], note = '';
-const cover = b => {
-  const src = b.coverUrl || (b.cover && `https://covers.openlibrary.org/b/id/${b.cover}-M.jpg`);
+const cover = (b, size = 'M') => {
+  const src = coverSrc(b, size);
   return src ? `<img class="cover" src="${esc(src)}" alt="Cover of ${esc(b.title)}" data-title="${esc(b.title)}">` : `<span class="cover nocover" data-letter="${esc(b.title[0])}">${esc(b.title)}</span>`;
 };
 main.addEventListener('error', e => { // a missing cover becomes a plain titled one
@@ -230,13 +309,15 @@ const searchBox = () => `<form id="search" class="search" novalidate><label for=
 const message = () => `<div role="status" id="note">${note ? `<p class="msg">${esc(note)}</p>` : ''}</div>`;
 function say(t) { note = t; const n = document.getElementById('note'); if (n) n.innerHTML = t ? `<p class="msg">${esc(t)}</p>` : ''; }
 
+// The home screen is a barcode, and three of its bars are book spines.
+const BARS = [[4, 1], [4, 1], [10], [3], 0, [6], [3], [12], [4, 1], [4, 1], 1, [3], [9], [5], 2, [3], [8], [4, 1], [4, 1]];
 function renderHome() {
-  main.innerHTML = `<div class="stack"><h1>What’s the best way to read it?</h1><p>Scan a book. I’ll check the library first, then compare stores.</p></div>
-    <button class="btn go big" id="scan" type="button">Scan a barcode</button>${message()}${searchBox()}
-    <section class="stack"><div><h2>No book nearby?</h2><p class="soft">Try a sample. Its prices and waits are made up.</p></div>
-    <div><div class="shelf">${SAMPLES.map((b, i) => `<button type="button" data-sample="${i}" aria-label="Try sample: ${esc(b.title)}">${cover(b)}</button>`).join('')}</div>
-    <div class="names">${SAMPLES.map(b => `<span><b>Sample</b><br>${b.kind}</span>`).join('')}</div></div></section>
-    <p class="small soft">The library is Maryland’s Digital Library, shared by Anne Arundel County. Borrow somewhere else? The store prices still work.</p>`;
+  main.innerHTML = `<h1 class="huge">Judge it by its barcode.</h1>
+    <div class="shelf">${BARS.map(b => typeof b === 'number' ? `<button type="button" class="spine s${b}" data-sample="${b}" aria-label="Try sample: ${esc(SAMPLES[b].title)}">${esc(SAMPLES[b].title)}</button>` : `<span aria-hidden="true" style="width:${b[0]}px;height:${b[1] ? 100 : 87}%"></span>`).join('')}</div>
+    <div class="digits" aria-hidden="true">${[...'READ IT FOR LESS'].map(c => `<span>${c}</span>`).join('')}</div>
+    <p>No book nearby? Pull a colored one. They’re samples with made-up prices.</p>
+    <button class="btn go big" id="scan" type="button">Scan a book</button>${message()}${searchBox()}
+    <p class="small">I check Maryland’s Digital Library, shared by Anne Arundel County, and then compare stores. Borrow somewhere else? The store prices still work.</p>`;
 }
 async function lookup(q) {
   q = q.trim();
@@ -279,8 +360,8 @@ function renderHits() {
     <p class="soft">Not here? Add the author’s last name and search again.</p>${message()}${searchBox()}`;
 }
 function renderConfirm() {
-  main.innerHTML = `<div class="confirm">${cover(book)}<h1>${esc(book.title)}</h1>${book.authors.length ? `<p>by ${esc(book.authors.join(', '))}</p>` : ''}</div>
-    <form class="stack" id="confirm" novalidate>${book.authors.length ? '' : '<label for="author">Who’s the author? It’s on the cover.<input id="author" autocomplete="off"></label><p class="err" role="alert"></p>'}<button class="btn go big" id="yes">Yes, that’s it</button><button class="btn" id="no" type="button">No, try again</button></form>`;
+  main.innerHTML = `<div class="confirm">${cover(book, 'L')}<div><p>Is this the one?</p><h1>${esc(book.title)}</h1>${book.authors.length ? `<p>by ${esc(book.authors.join(', '))}</p>` : ''}</div></div>
+    <form class="stack" id="confirm" novalidate>${book.authors.length ? '' : '<label for="author">Who’s the author? It’s on the cover.<input id="author" autocomplete="off"></label><p class="err" role="alert"></p>'}<button class="btn go big" id="yes">Yes, open it</button><button class="btn" id="no" type="button">No, try again</button></form>`;
 }
 
 function confirmBook(f) {
@@ -289,7 +370,7 @@ function confirmBook(f) {
     if (!a.value.trim()) { f.querySelector('.err').textContent = 'Add the author so I find the right ebook and audiobook.'; return; }
     book = { ...book, authors: [a.value.trim()] }; learn(book); loadBook();
   }
-  go('book', true);
+  const from = coverSpot(); go('book', true); if (from) openCover(from);
 }
 
 // ---------- Scanner ----------
@@ -310,8 +391,8 @@ const read = async image => {
 function stopCamera() { camRun++; stream?.getTracks().forEach(t => t.stop()); stream = null; }
 function renderScan() {
   note = '';
-  main.innerHTML = `<h1>Scan the barcode</h1><div class="cam"><video playsinline muted autoplay aria-label="Camera view"></video></div>
-    <p id="hint">Point at the barcode. No need to get close.</p>${message()}
+  main.innerHTML = `<h1>Point me at the barcode</h1><div class="cam"><video playsinline muted autoplay aria-label="Camera view"></video><span class="beam" aria-hidden="true"></span></div>
+    <p id="hint">No need to get close.</p>${message()}
     <label class="btn file">Take a photo instead<input id="photo" type="file" accept="image/*" capture="environment"></label>${searchBox()}`;
   startCamera();
 }
@@ -342,7 +423,7 @@ async function startCamera() {
       if (id !== camRun) return;
       if (r?.isbn) {
         navigator.vibrate?.(60); video.pause();
-        main.querySelector('.cam').insertAdjacentHTML('beforeend', '<p style="position:absolute;inset:0;display:grid;place-content:center;text-align:center;background:#17453be0;color:#ffd98a;font:30px/1.3 Young Serif,Georgia,serif">Got it!<br>Finding your book…</p>');
+        main.querySelector('.cam').insertAdjacentHTML('beforeend', '<p class="got"><b>Got it!</b>Finding your book…</p>');
         findIsbn(r.isbn);
       } else if (r) { if (++others === 4) say(NOT_BOOK); } // the ISBN may be the next thing it sees, so don't complain at once
       else if (!warned && Date.now() - began > 10000) { warned = true; say('Still looking. Try more light, or tilt the book to lose the glare.'); }
@@ -425,35 +506,43 @@ function optionRow(r) {
       <div class="row"><a class="btn" href="${esc(link(r, r))}" target="_blank" rel="noopener">${openStore(r)}</a>${editing === r.id || book.sample ? '' : `<button class="link" type="button" data-edit="${r.id}">${label}</button>`}</div>
       ${r.state === 'ok' && r.wait == null && editing !== r.id ? `<button class="btn" type="button" data-today="${r.id}">I can get it today</button>` : ''}</div>` : ''}</div>`;
 }
-function answerCard(all) {
+const JUMP = { audible: 'Audible', kindle: 'Kindle' };
+const cash = o => o.cost === 0 ? 'Free' : o.how === 'credit' ? '1 credit' : money(o.cost);
+function answer(all) {
   const waiting = all.filter(r => r.state === 'loading'), rec = recommend(all, speed, settings);
-  if (waiting.some(r => r.libby)) return '<h1>Checking your library…</h1><p>It could be free there, so I’m waiting for Libby before I answer.</p>';
-  if (waiting.length && !rec.picks.length && !rec.release) return '<h1>Checking stores…</h1><p>This takes a few seconds.</p>';
-  const src = { sample: '', live: ', live', mine: ', entered by you' }, old = rec.picks.find(p => p.o.old);
+  if (waiting.some(r => r.libby)) return { page: '<h1>Checking your library…</h1><p>It could be free there, so I’m waiting for Libby before I answer.</p>', acts: '' };
+  if (waiting.length && !rec.picks.length && !rec.release) return { page: '<h1>Checking stores…</h1><p>This takes a few seconds.</p>', acts: '' };
+  const [best, soon] = rec.picks, old = rec.picks.find(p => p.o.old), libby = all.find(r => r.libby && r.release);
   const text = rec.release ? `It comes out ${fullDay(rec.release)}. If the library is taking holds, you can place one now for free.` : rec.text;
-  const libby = all.find(r => r.libby && r.release);
-  return `<h1>${esc(rec.headline)}</h1><p>${esc(text)}${old ? ` You added that ${old.o.libby ? 'wait' : 'price'} on ${day(old.o.at)}, so check it again.` : ''}</p>
-    ${rec.picks.length ? `<div class="picks">${rec.picks.map(p => `<div class="pick"><span>${p.label}</span><b>${p.o.cost === 0 ? 'Free' : p.o.how === 'credit' ? '1 credit' : money(p.o.cost)}</b><span>${p.o.store} ${p.o.format.toLowerCase()}, ${waitText(p.o)}${src[p.o.src]}</span></div>`).join('')}</div>
-    <div class="acts">${rec.picks.map((p, i) => `<a class="btn${i ? ' two' : ''}" href="${esc(link(p.o, p.o))}" target="_blank" rel="noopener">${pickLabel(p.o)}</a>`).join('')}</div>` : ''}
-    ${rec.release && libby ? `<a class="btn" href="${esc(link(libby, libby))}" target="_blank" rel="noopener">Open library</a>` : ''}
-    ${waiting.length ? '<p class="small">Still checking a few stores…</p>' : rec.gap ? `<p class="small">${esc(rec.gap)} ${rec.ask.map(k => `<button class="link" type="button" data-jump="${k}">${k === 'audible' ? 'Audible' : 'Kindle'}</button>`).join(' or ')}</p>` : ''}
-    ${!rec.picks.length && rec.ask.length ? `<div class="acts">${rec.ask.map(k => `<button class="btn two" type="button" data-jump="${k}">Check ${k === 'audible' ? 'Audible' : 'Kindle'}</button>`).join('')}</div>` : ''}
-    ${rec.shelf ? `<p class="small">Barnes & Noble lists print at ${money(rec.shelf.cost)} online. Is it in front of you?</p><button class="btn two" type="button" data-today="${rec.shelf.id}">I can get it today</button>` : ''}`;
+  const go = (href, t) => `<a class="btn act" href="${esc(href)}" target="_blank" rel="noopener">${t}</a>`;
+  const facts = o => [`${o.store} ${o.format.toLowerCase()}`, waitText(o), o.src === 'sample' ? '' : tag(o)].filter(Boolean).join(', ');
+  const page = `${best ? `<p class="label">${best.label}</p><p class="cash${cash(best.o).length > 6 ? ' long' : ''}">${cash(best.o)}</p>` : ''}
+    <h1>${esc(rec.headline)}</h1>${best ? `<p class="small">${esc(facts(best.o))}</p>` : ''}
+    <p>${esc(text)}${old ? ` You added that ${old.o.libby ? 'wait' : 'price'} on ${day(old.o.at)}, so check it again.` : ''}</p>
+    ${waiting.length ? '<p class="small">Still checking a few stores…</p>' : rec.gap ? `<p class="small">${esc(rec.gap)} ${rec.ask.map(k => `<button class="link" type="button" data-jump="${k}">${JUMP[k]}</button>`).join(' or ')}</p>` : ''}
+    ${rec.shelf ? `<div class="foot2"><p class="small">Barnes & Noble lists print at ${money(rec.shelf.cost)} online. Is it in front of you?</p><button class="link" type="button" data-today="${rec.shelf.id}">I can get it today</button></div>` : ''}
+    ${soon ? `<div class="foot2"><a class="link" href="${esc(link(soon.o, soon.o))}" target="_blank" rel="noopener">Read it now: ${cash(soon.o)}</a><p class="small">${esc(facts(soon.o))}</p></div>` : ''}`;
+  const acts = best ? go(link(best.o, best.o), pickLabel(best.o)) : rec.release && libby ? go(link(libby, libby), 'Open library')
+    : rec.ask.map(k => `<button class="btn act" type="button" data-jump="${k}">Check ${JUMP[k]}</button>`).join('');
+  return { page, acts };
 }
 function renderBook() {
   if (editing && main.querySelector('form[data-form]')) keepDraft();
-  const focus = document.activeElement?.id, all = rows();
+  if (motion && view === 'book' && main.querySelector('.page')) { dirty = true; return; }
+  const focus = document.activeElement?.id, all = rows(), a = answer(all), prices = side === 'prices';
   const known = all.filter(r => r.state !== 'todo'), rest = all.filter(r => r.state === 'todo');
   const who = book.aka ? `${book.aka} (${book.authors[0]})` : book.authors.join(', ');
-  main.innerHTML = `${book.sample ? '<div class="msg slim"><span><b>Sample.</b> Prices are made up.</span><button class="link" id="real" type="button">See real prices</button></div>' : ''}
-    <div class="bookhead">${cover(book)}<div><h2>${esc(book.title)}</h2><p class="soft">${esc(who)}</p></div></div>
-    <fieldset class="speed"><legend>How soon do you want it?</legend><div>${[['now', 'Right now'], ['weeks', '2 weeks'], ['norush', 'No rush']].map(([k, t]) => `<button type="button" id="sp-${k}" data-speed="${k}" aria-pressed="${k === speed}">${t}</button>`).join('')}</div></fieldset>
-    <section class="answer" aria-live="polite">${answerCard(all)}</section>
-    <button class="btn" id="scan" type="button">Scan another book</button>
-    <section class="stack"><div><h2>Prices and waits</h2><p class="soft small">Tap one to open it or change it.</p></div><div class="list">${known.map(optionRow).join('')}</div>
-    ${rest.length ? `<button class="btn" type="button" id="more" aria-expanded="${more}">${more ? 'Hide' : 'Show'} ${rest.length} without a live price</button>${more ? `<div class="list">${rest.map(optionRow).join('')}</div>` : ''}` : ''}
-    <p class="small soft">Libby waits are for Maryland’s Digital Library, which Anne Arundel shares. If your Libby app shows a different wait, add that one.</p></section>`;
+  main.innerHTML = `${book.sample ? '<div class="slim"><span>Sample, made-up prices</span><button class="link" id="real" type="button">See real prices</button></div>' : ''}
+    <div class="sheet"><section class="page answer"${prices ? ' hidden' : ''} aria-live="polite"><div class="bookhead"><h2>${esc(book.title)}</h2><p>${esc(who)}</p></div>${a.page}<span class="ribbon" aria-hidden="true" style="height:${ribbonAt}%"></span></section>
+    <section class="page prices"${prices ? '' : ' hidden'}><div class="top"><h2>Every way to read it</h2><button class="link" type="button" data-turn="answer">Back</button></div><p class="small">Tap one to open it or change it.</p>
+      <div class="list">${known.map(optionRow).join('')}</div>
+      ${rest.length ? `<button class="btn" type="button" id="more" aria-expanded="${more}">${more ? 'Hide' : 'Show'} ${rest.length} without a live price</button>${more ? `<div class="list">${rest.map(optionRow).join('')}</div>` : ''}` : ''}
+      <p class="small">Libby waits are for Maryland’s Digital Library, which Anne Arundel shares. If your Libby app shows a different wait, add that one.</p></section></div>
+    <div class="dock${prices ? '' : ' stay'}"><fieldset class="speed"><legend>How long can you wait?</legend><div>${[['now', 'Right now'], ['weeks', '2 weeks'], ['norush', 'No rush']].map(([k, t]) => `<button type="button" id="sp-${k}" data-speed="${k}" aria-pressed="${k === speed}">${t}</button>`).join('')}</div></fieldset>
+    <div class="acts">${a.acts}</div></div>
+    <div class="pair"><button class="link" id="turn" type="button" data-turn="${prices ? 'answer' : 'prices'}">${prices ? 'Back to answer' : 'Every price'}</button><button class="link" id="scan" type="button">Scan another</button></div>`;
   if (focus) document.getElementById(focus)?.focus({ preventScroll: true });
+  if (!motion) moveRibbon();
 }
 function keepDraft() {
   const d = new FormData(main.querySelector('form[data-form]'));
@@ -462,7 +551,7 @@ function keepDraft() {
 function edit(id, jump) {
   editing = id; draft = null; main.querySelector('form[data-form]')?.remove();
   if (id) { opened = id; more ||= rows().find(r => r.id === id).state === 'todo'; }
-  const was = opened; renderBook();
+  const was = opened; if (id && side !== 'prices') turnPage('prices'); else renderBook();
   if (jump) document.getElementById('opt-' + id).scrollIntoView({ block: 'start' });
   (id ? main.querySelector('form[data-form] input, form[data-form] select') : document.getElementById('row-' + was))?.focus({ preventScroll: !!jump });
 }
@@ -472,8 +561,7 @@ function saveEntry(id, e) {
   all[bookKey(book)] = book.isbn ? rest : entries;
   if (book.isbn) { if (print) all[printKey()] = { 'bn-print': print }; else delete all[printKey()]; }
   store.set('entries', all);
-  editing = null; draft = null; main.querySelector('form[data-form]')?.remove(); renderBook();
-  main.querySelector('.answer').scrollIntoView({ block: 'center' });
+  editing = null; draft = null; main.querySelector('form[data-form]')?.remove(); turnPage('answer');
 }
 // Points at the box that needs fixing and says why.
 function flag(form, field, text) {
@@ -524,15 +612,17 @@ main.addEventListener('submit', e => {
 main.addEventListener('change', e => { if (e.target.id === 'photo') readPhoto(e.target.files[0]); });
 main.addEventListener('click', e => {
   const t = e.target.closest('button,a'); if (!t) return;
+  if (motion) { const again = dirty; stopMotion(); if (again) setTimeout(() => { if (view === 'book') renderBook(); }); } // a tap never waits for an animation
   const d = t.dataset;
   if (t.id === 'scan') { pending = null; go('scan', view === 'scan'); }
   else if (t.id === 'more') { more = !more; renderBook(); }
   else if (d.row) { opened = opened === d.row ? null : d.row; if (editing) { editing = null; draft = null; main.querySelector('form[data-form]')?.remove(); } renderBook(); }
   else if (t.id === 'no') { if (book.isbn) forget(book.isbn); note = ''; go('home', true); }
   else if (t.id === 'real') { speed = 'norush'; const s = book; note = ''; go('home', true); lookup(`${s.title} ${s.authors[0]}`); }
-  else if (d.sample) { pending = null; openBook(SAMPLES[d.sample], 'book'); }
-  else if (d.hit) { const b = pending ? { ...hits[d.hit], isbn: pending } : hits[d.hit]; if (pending) learn(b); pending = null; openBook(b, 'book'); }
-  else if (d.speed) { speed = d.speed; renderBook(); saveSpot(); history.replaceState(here(), ''); }
+  else if (d.sample) { pending = null; openBook(SAMPLES[d.sample], 'confirm'); }
+  else if (d.hit) { const b = pending ? { ...hits[d.hit], isbn: pending } : hits[d.hit]; if (pending) learn(b); pending = null; openBook(b, 'book', t); }
+  else if (d.speed) { speed = d.speed; editing ? renderBook() : turnPage('answer'); saveSpot(); history.replaceState(here(), ''); }
+  else if (d.turn) { editing = null; draft = null; main.querySelector('form[data-form]')?.remove(); turnPage(d.turn); }
   else if (d.edit) edit(d.edit);
   else if (d.jump) edit(d.jump, true);
   else if (d.today) saveEntry(d.today, { cost: live[d.today].cost, wait: 0 });
