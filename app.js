@@ -25,17 +25,17 @@ const SAMPLES = [
 let book = null, live = {}, entries = {}, speed = 'norush', editing = null, draft = null, run = 0;
 
 // ---------- Network ----------
+// The free book catalog sometimes stalls or drops a request, so ask again after a pause and take the first good answer.
 async function getJson(url) {
-  for (let attempt = 0; ; attempt++) {
-    const stop = new AbortController(), timer = setTimeout(() => stop.abort(), 9000);
-    try {
-      const r = await fetch(url, { signal: stop.signal });
-      if (!r.ok) throw Object.assign(new Error('HTTP ' + r.status), { status: r.status });
-      return await r.json();
-    } catch (e) {
-      if (attempt || (e.status >= 400 && e.status < 500)) throw e;
-    } finally { clearTimeout(timer); }
-  }
+  const stop = new AbortController();
+  const ask = async pause => {
+    await new Promise(r => setTimeout(r, pause));
+    const r = await fetch(url, { signal: stop.signal });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    return r.json();
+  };
+  const timer = setTimeout(() => stop.abort(), 20000);
+  try { return await Promise.any([0, 3500, 8000].map(ask)); } finally { clearTimeout(timer); stop.abort(); }
 }
 const OL = 'https://openlibrary.org/search.json?';
 const FIELDS = 'key,title,author_name,cover_i,first_publish_year,editions,editions.title,editions.cover_i';
@@ -57,7 +57,7 @@ async function byIsbn(isbn) {
   return null;
 }
 async function byWords(q) {
-  const r = await getJson(`${OL}q=${encodeURIComponent(q)}&fields=${FIELDS}&limit=15`);
+  const r = await getJson(`${OL}q=${encodeURIComponent(q)}&fields=key,title,author_name,cover_i,first_publish_year&limit=15`);
   const junk = d => /^(summary|study guide|analysis|workbook|sparknotes)\b/i.test(d.title) || !d.author_name;
   return r.docs.sort((a, b) => junk(a) - junk(b)).slice(0, 8).map(d => fromOL(d));
 }
